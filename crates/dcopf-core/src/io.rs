@@ -19,80 +19,147 @@ pub struct CsvTable {
 }
 
 /// Parses RFC-4180 CSV text into raw records, supporting commas, `""` escapes, and embedded
-/// newlines inside double-quoted fields.
+/// newlines inside double-quoted fields, with a fast byte-slice scan for unquoted fields.
 fn parse_rfc4180_records(input: &str, source_name: &str) -> Result<Vec<Vec<String>>> {
     let text = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let mut records: Vec<Vec<String>> = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let est_rows = bytes.iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut records: Vec<Vec<String>> = Vec::with_capacity(est_rows);
     let mut current_row: Vec<String> = Vec::new();
+    let mut est_cols = 0usize;
     let mut field = String::new();
-    let mut in_quotes = false;
     let mut line_num = 1usize;
+    let mut pos = 0usize;
 
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    let _ = chars.next();
-                    field.push('"');
+    while pos < len {
+        if bytes[pos] == b'"' {
+            // Quoted RFC-4180 field.
+            pos += 1;
+            field.clear();
+            let mut closed = false;
+            while pos < len {
+                let b = bytes[pos];
+                if b == b'"' {
+                    if pos + 1 < len && bytes[pos + 1] == b'"' {
+                        field.push('"');
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
                 } else {
-                    in_quotes = false;
+                    let start = pos;
+                    while pos < len && bytes[pos] != b'"' {
+                        if bytes[pos] == b'\n' {
+                            line_num += 1;
+                        }
+                        pos += 1;
+                    }
+                    field.push_str(&text[start..pos]);
                 }
-            } else {
-                if ch == '\n' {
-                    line_num += 1;
+            }
+            if !closed {
+                return Err(DcopfError::ParseError {
+                    source_name: source_name.to_string(),
+                    line: line_num,
+                    detail: String::from("unterminated quoted CSV field at EOF"),
+                });
+            }
+            current_row.push(std::mem::take(&mut field));
+            if pos < len {
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                        if pos == len {
+                            current_row.push(String::new());
+                        }
+                    }
+                    b'\r' => {
+                        pos += 1;
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        line_num += 1;
+                        if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
+                            est_cols = est_cols.max(current_row.len());
+                            records.push(std::mem::replace(
+                                &mut current_row,
+                                Vec::with_capacity(est_cols),
+                            ));
+                        } else {
+                            current_row.clear();
+                        }
+                    }
+                    b'\n' => {
+                        pos += 1;
+                        line_num += 1;
+                        if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
+                            est_cols = est_cols.max(current_row.len());
+                            records.push(std::mem::replace(
+                                &mut current_row,
+                                Vec::with_capacity(est_cols),
+                            ));
+                        } else {
+                            current_row.clear();
+                        }
+                    }
+                    _ => {}
                 }
-                field.push(ch);
             }
         } else {
-            match ch {
-                '"' if field.is_empty() => {
-                    in_quotes = true;
-                }
-                ',' => {
-                    current_row.push(std::mem::take(&mut field));
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        let _ = chars.next();
+            // Unquoted field: direct byte-slice scan to next `,`, `\r`, or `\n`.
+            let start = pos;
+            while pos < len && !matches!(bytes[pos], b',' | b'\r' | b'\n') {
+                pos += 1;
+            }
+            current_row.push(text[start..pos].to_string());
+            if pos < len {
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                        if pos == len {
+                            current_row.push(String::new());
+                        }
                     }
-                    line_num += 1;
-                    current_row.push(std::mem::take(&mut field));
-                    if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
-                        records.push(std::mem::take(&mut current_row));
-                    } else {
-                        current_row.clear();
+                    b'\r' => {
+                        pos += 1;
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        line_num += 1;
+                        if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
+                            est_cols = est_cols.max(current_row.len());
+                            records.push(std::mem::replace(
+                                &mut current_row,
+                                Vec::with_capacity(est_cols),
+                            ));
+                        } else {
+                            current_row.clear();
+                        }
                     }
-                }
-                '\n' => {
-                    line_num += 1;
-                    current_row.push(std::mem::take(&mut field));
-                    if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
-                        records.push(std::mem::take(&mut current_row));
-                    } else {
-                        current_row.clear();
+                    b'\n' => {
+                        pos += 1;
+                        line_num += 1;
+                        if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
+                            est_cols = est_cols.max(current_row.len());
+                            records.push(std::mem::replace(
+                                &mut current_row,
+                                Vec::with_capacity(est_cols),
+                            ));
+                        } else {
+                            current_row.clear();
+                        }
                     }
-                }
-                other => {
-                    field.push(other);
+                    _ => {}
                 }
             }
         }
     }
 
-    if in_quotes {
-        return Err(DcopfError::ParseError {
-            source_name: source_name.to_string(),
-            line: line_num,
-            detail: String::from("unterminated quoted CSV field at EOF"),
-        });
-    }
-
-    if !field.is_empty() || !current_row.is_empty() {
-        current_row.push(field);
-        if !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
-            records.push(current_row);
-        }
+    if !current_row.is_empty() && !(current_row.len() == 1 && current_row[0].trim().is_empty()) {
+        records.push(current_row);
     }
 
     Ok(records)
@@ -155,12 +222,12 @@ impl CsvTable {
         let mut out = Vec::with_capacity(self.rows.len());
         for (idx, row) in self.rows.iter().enumerate() {
             let raw = row.get(col).map(String::as_str).unwrap_or("").trim();
-            let cleaned = if raw.contains(',') {
-                raw.replace(',', "")
+            let parsed = if raw.contains(',') {
+                raw.replace(',', "").parse::<f64>()
             } else {
-                raw.to_string()
+                raw.parse::<f64>()
             };
-            let val = cleaned.parse::<f64>().map_err(|_| DcopfError::ParseError {
+            let val = parsed.map_err(|_| DcopfError::ParseError {
                 source_name: String::from("CsvTable::column_f64"),
                 line: idx + 2,
                 detail: format!("failed to parse '{raw}' as f64 in column '{header_name}'"),
@@ -188,12 +255,12 @@ impl CsvTable {
         let mut out = Vec::with_capacity(self.rows.len());
         for (idx, row) in self.rows.iter().enumerate() {
             let raw = row.get(col).map(String::as_str).unwrap_or("").trim();
-            let cleaned = if raw.contains(',') {
-                raw.replace(',', "")
+            let parsed = if raw.contains(',') {
+                raw.replace(',', "").parse::<i64>()
             } else {
-                raw.to_string()
+                raw.parse::<i64>()
             };
-            let val = cleaned.parse::<i64>().map_err(|_| DcopfError::ParseError {
+            let val = parsed.map_err(|_| DcopfError::ParseError {
                 source_name: String::from("CsvTable::column_i64"),
                 line: idx + 2,
                 detail: format!("failed to parse '{raw}' as i64 in column '{header_name}'"),

@@ -1283,6 +1283,7 @@ def main() -> int:
         last_scale["min_ms"] = float(np.min(run_times))
         last_scale["max_ms"] = float(np.max(run_times))
         results["scale"] = last_scale
+        results["scale_ms_median"] = float(last_scale["median_ms"])
     else:
         raise FileNotFoundError(f"missing scale CSV: {args.scale_csv}")
 
@@ -1312,6 +1313,7 @@ def main() -> int:
         "parity_ms": round(results["parity"]["elapsed_ms"], 3),
         "parity_cost": results["parity"]["total_production_cost"],
         "parity_congested_hours": results["parity"]["congested_hours"],
+        "scale_ms_median": float(results["scale_ms_median"]),
         "scale_median_ms": round(results["scale"]["median_ms"], 3),
         "scale_runs_ms": [round(x, 3) for x in results["scale"]["runs_ms"]],
         "scale_cost": results["scale"]["total_production_cost"],

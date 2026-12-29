@@ -2,7 +2,7 @@
   "repo": "dcopf-rs",
   "crate": "dcopf",
   "domain": "energy",
-  "measured_at_utc": "2026-12-29T09:56:09Z",
+  "measured_at_utc": "2026-12-29T17:14:43Z",
   "primary_host": "b1",
   "engines": {
     "rust_b1": null,
@@ -4372,7 +4372,7 @@
           ]
         }
       },
-      "standard_grids_ms": 41.64896500878967,
+      "standard_grids_ms": 41.02779598906636,
       "parity": {
         "mode": "hourly_profile_dispatch",
         "input": "benchmarks/data/parity.csv",
@@ -4388,7 +4388,7 @@
         "lmp_min": 35.99999999999999,
         "lmp_p50": 37.08700000000001,
         "lmp_max": 37.40480107425176,
-        "elapsed_ms": 223.00444400752895,
+        "elapsed_ms": 221.58331799437292,
         "price_load_ols": {
           "num_obs": 168,
           "num_params": 2,
@@ -4445,7 +4445,7 @@
         "lmp_min": 35.99999999999998,
         "lmp_p50": 37.086999999999996,
         "lmp_max": 37.40499048069221,
-        "elapsed_ms": 10271.541857015109,
+        "elapsed_ms": 10846.267171000363,
         "price_load_ols": {
           "num_obs": 8760,
           "num_params": 2,
@@ -4487,14 +4487,15 @@
           "num_clusters": 365
         },
         "runs_ms": [
-          10393.79864098737,
-          10319.685652997578,
-          10271.541857015109
+          10552.05217198818,
+          11074.783716991078,
+          10846.267171000363
         ],
-        "median_ms": 10319.685652997578,
-        "min_ms": 10271.541857015109,
-        "max_ms": 10393.79864098737
+        "median_ms": 10846.267171000363,
+        "min_ms": 10552.05217198818,
+        "max_ms": 11074.783716991078
       },
+      "scale_ms_median": 10846.267171000363,
       "eia_real": {
         "source_860": "/tmp/rust-econ-fleet/real_data/eia_form860_generators_real.csv",
         "source_923": "/tmp/rust-econ-fleet/real_data/eia_form923_gen_fuel_real.csv",
@@ -4820,10 +4821,10 @@
             "lp_iterations": 12
           }
         },
-        "elapsed_ms": 488.1296090024989
+        "elapsed_ms": 651.1932239809539
       },
-      "peak_rss_mb": 242.0625,
-      "total_elapsed_ms": 31741.297358996235
+      "peak_rss_mb": 238.94921875,
+      "total_elapsed_ms": 33391.23220401234
     },
     "r_m5": {
       "engine": "R",
@@ -4843,7 +4844,7 @@
         "lmp_min": 36,
         "lmp_p50": 37.087,
         "lmp_max": 37.40480107425174,
-        "elapsed_ms": 73.00000000000007,
+        "elapsed_ms": 111.0000000000001,
         "price_load_ols": {
           "num_obs": 168,
           "num_params": 2,
@@ -4885,12 +4886,12 @@
           "num_clusters": 7
         }
       },
-      "parity_ms": 73.00000000000007,
-      "scale_ms_median": 585.0000000000001,
+      "parity_ms": 111.0000000000001,
+      "scale_ms_median": 622.0000000000001,
       "scale_runs_ms": [
-        585.0000000000001,
-        605,
-        566.0000000000001
+        662.9999999999998,
+        622.0000000000001,
+        579.0000000000002
       ],
       "scale_n": 8760,
       "scale_metrics": {
@@ -4908,7 +4909,7 @@
         "lmp_min": 36,
         "lmp_p50": 37.087,
         "lmp_max": 37.40499048069222,
-        "elapsed_ms": 566.0000000000001,
+        "elapsed_ms": 579.0000000000002,
         "price_load_ols": {
           "num_obs": 8760,
           "num_params": 2,
@@ -9306,21 +9307,29 @@
           ]
         }
       },
-      "total_elapsed_ms": 1995
+      "total_elapsed_ms": 2231.0000000000005
     },
     "rust_m5": {
       "input": "benchmarks/data/scale.csv",
       "threads": 10,
       "runs": 3,
-      "cold_ms": 46.773250000000004,
+      "cold_ms": 7.3945,
       "warm_runs_ms": [
-        37.221,
-        37.826291,
-        36.680958
+        5.815416,
+        5.975542000000001,
+        5.762042
       ],
-      "median_ms": 37.221,
-      "min_ms": 36.680958,
-      "max_ms": 37.826291,
+      "median_ms": 5.815416,
+      "scale_ms_median": 5.815416,
+      "min_ms": 5.762042,
+      "max_ms": 5.975542000000001,
+      "threads_scaling": {
+        "threads_1": 1,
+        "threads_1_ms": 17.630708,
+        "threads_n": 10,
+        "threads_n_ms": 5.815416,
+        "speedup_vs_1t": 3.031719140986646
+      },
       "estimates": {
         "mode": "hourly_profile_dispatch",
         "input": "benchmarks/data/scale.csv",
@@ -9334,7 +9343,7 @@
         "congested_hours": 2098,
         "load_weighted_lmp_mean": 36.78934686641216,
         "load_weighted_lmp_std": 0.5987295614695453,
-        "lmp_min": 35.99999999999999,
+        "lmp_min": 36,
         "lmp_p50": 37.087,
         "lmp_max": 37.40499048069221,
         "price_load_ols": {
@@ -9343,41 +9352,41 @@
           "residual_dof": 8758,
           "coefficients": [
             32.155286226411654,
-            0.027384378965912753
+            0.02738437896591276
           ],
           "se_analytic": [
-            0.02380609231990906,
-            0.00014168429402387645
+            0.023806092319909065,
+            0.00014168429402387647
           ],
           "se_hc1_sandwich": [
-            0.019306713853180377,
-            0.00010509385519699103
+            0.019306713853188072,
+            0.00010509385519704285
           ],
           "se_newey_west_hac": [
-            0.030963384164357295,
-            0.00017124917559410076
+            0.030963384164371426,
+            0.00017124917559419522
           ],
           "t_stats": [
-            1045.020203688533,
-            160.32604679754644
+            1045.0202036885235,
+            160.32604679754314
           ],
           "p_values": [
             0,
             0
           ],
-          "r_squared": 0.8100800787060791,
-          "adj_r_squared": 0.8100583933987836,
-          "f_stat": 37356.172438214555,
+          "r_squared": 0.8100800787060793,
+          "adj_r_squared": 0.8100583933987838,
+          "f_stat": 37356.17243821458,
           "f_p_value": 0,
-          "wald_chi2_stat": 25704.441281729054,
+          "wald_chi2_stat": 25704.441281727995,
           "wald_chi2_p_value": 0,
           "se_cluster_cr1": [
-            0.030770013931707196,
-            0.00017080430480826794
+            0.030770013931707477,
+            0.0001708043048082715
           ],
           "num_clusters": 365
         },
-        "elapsed_ms": 36.578708
+        "elapsed_ms": 5.503
       }
     },
     "stata_mm4": {
@@ -9385,26 +9394,26 @@
       "stata_version": "19.5",
       "stata_edition": "SE",
       "parity_ms": 9.0,
-      "parity_load_ms": 132.0,
-      "parity_e2e_ms": 141.0,
+      "parity_load_ms": 129.0,
+      "parity_e2e_ms": 138.0,
       "parity_cold_ms": 10.0,
       "parity_runs_ms": [
         9.0,
         9.0,
         9.0
       ],
-      "scale_ms_median": 1883.0,
-      "scale_load_ms": 66.0,
-      "scale_e2e_ms": 1949.0,
-      "scale_cold_ms": 1110.0,
+      "scale_ms_median": 1555.0,
+      "scale_load_ms": 58.0,
+      "scale_e2e_ms": 1613.0,
+      "scale_cold_ms": 1143.0,
       "scale_runs_ms": [
-        1936.0,
-        1705.0,
-        1883.0
+        1555.0,
+        2868.0,
+        1230.9999999999998
       ],
       "scale_n": 8760,
       "scale_note": "Full uncapped 8,760-hour IEEE 30-bus annual dispatch, 3 warm iterations",
-      "standard_grids_ms": 12.0,
+      "standard_grids_ms": 8.0,
       "ieee14": {
         "grid": "IEEE 14-bus",
         "num_buses": 14,
@@ -13833,7 +13842,7 @@
         "lmp_min": 35.99999999999999,
         "lmp_p50": 37.087,
         "lmp_max": 37.404990480692206,
-        "elapsed_ms": 1110.0,
+        "elapsed_ms": 1143.0,
         "price_load_ols": {
           "num_obs": 8760,
           "num_params": 2,
@@ -13875,13 +13884,13 @@
           "num_clusters": 365
         },
         "runs_ms": [
-          1936.0,
-          1705.0,
-          1883.0
+          1555.0,
+          2868.0,
+          1230.9999999999998
         ],
-        "median_ms": 1883.0,
-        "min_ms": 1705.0,
-        "max_ms": 1936.0
+        "median_ms": 1555.0,
+        "min_ms": 1230.9999999999998,
+        "max_ms": 2868.0
       },
       "eia_real": {
         "source_860": "/Volumes/mm4ssd/rust-econ-fleet/real_data/eia_form860_generators_real.csv",
@@ -14204,7 +14213,7 @@
             "lp_iterations": 103
           }
         },
-        "elapsed_ms": 3642.0
+        "elapsed_ms": 4062.0000000000005
       },
       "stata_builtin_checks": {
         "lp_ieee14_converged": 1,
@@ -14226,15 +14235,23 @@
       "input": "benchmarks/data/scale.csv",
       "threads": 10,
       "runs": 3,
-      "cold_ms": 54.002,
+      "cold_ms": 9.715125,
       "warm_runs_ms": [
-        51.258792,
-        52.565083,
-        50.925083
+        4.655167,
+        4.479792,
+        4.5891660000000005
       ],
-      "median_ms": 51.258792,
-      "min_ms": 50.925083,
-      "max_ms": 52.565083,
+      "median_ms": 4.5891660000000005,
+      "scale_ms_median": 4.5891660000000005,
+      "min_ms": 4.479792,
+      "max_ms": 4.655167,
+      "threads_scaling": {
+        "threads_1": 1,
+        "threads_1_ms": 13.3465,
+        "threads_n": 10,
+        "threads_n_ms": 4.5891660000000005,
+        "speedup_vs_1t": 2.9082626342128393
+      },
       "estimates": {
         "mode": "hourly_profile_dispatch",
         "input": "benchmarks/data/scale.csv",
@@ -14248,7 +14265,7 @@
         "congested_hours": 2098,
         "load_weighted_lmp_mean": 36.78934686641216,
         "load_weighted_lmp_std": 0.5987295614695453,
-        "lmp_min": 35.99999999999999,
+        "lmp_min": 36,
         "lmp_p50": 37.087,
         "lmp_max": 37.40499048069221,
         "price_load_ols": {
@@ -14257,56 +14274,64 @@
           "residual_dof": 8758,
           "coefficients": [
             32.155286226411654,
-            0.027384378965912753
+            0.02738437896591276
           ],
           "se_analytic": [
-            0.02380609231990906,
-            0.00014168429402387645
+            0.023806092319909065,
+            0.00014168429402387647
           ],
           "se_hc1_sandwich": [
-            0.019306713853180377,
-            0.00010509385519699103
+            0.019306713853188072,
+            0.00010509385519704285
           ],
           "se_newey_west_hac": [
-            0.030963384164357295,
-            0.00017124917559410076
+            0.030963384164371426,
+            0.00017124917559419522
           ],
           "t_stats": [
-            1045.0202036885312,
-            160.3260467975453
+            1045.0202036885235,
+            160.32604679754314
           ],
           "p_values": [
             0,
             0
           ],
-          "r_squared": 0.8100800787060791,
-          "adj_r_squared": 0.8100583933987836,
-          "f_stat": 37356.172438214555,
+          "r_squared": 0.8100800787060793,
+          "adj_r_squared": 0.8100583933987838,
+          "f_stat": 37356.17243821458,
           "f_p_value": 0,
-          "wald_chi2_stat": 25704.441281728683,
+          "wald_chi2_stat": 25704.441281727995,
           "wald_chi2_p_value": 0,
           "se_cluster_cr1": [
-            0.030770013931707252,
-            0.00017080430480826916
+            0.030770013931707477,
+            0.0001708043048082715
           ],
           "num_clusters": 365
         },
-        "elapsed_ms": 50.754083
+        "elapsed_ms": 4.327667
       }
     },
     "rust_m4": {
       "input": "benchmarks/data/scale.csv",
       "threads": 10,
       "runs": 3,
-      "cold_ms": 47.372959,
+      "cold_ms": 8.116375,
       "warm_runs_ms": [
-        42.305667,
-        41.045792,
-        39.646625
+        4.490292,
+        4.543625,
+        4.747084
       ],
-      "median_ms": 41.045792,
-      "min_ms": 39.646625,
-      "max_ms": 42.305667,
+      "median_ms": 4.543625,
+      "scale_ms_median": 4.543625,
+      "min_ms": 4.490292,
+      "max_ms": 4.747084,
+      "threads_scaling": {
+        "threads_1": 1,
+        "threads_1_ms": 13.37675,
+        "threads_n": 10,
+        "threads_n_ms": 4.543625,
+        "speedup_vs_1t": 2.944069988170239
+      },
       "estimates": {
         "mode": "hourly_profile_dispatch",
         "input": "benchmarks/data/scale.csv",
@@ -14320,7 +14345,7 @@
         "congested_hours": 2098,
         "load_weighted_lmp_mean": 36.78934686641216,
         "load_weighted_lmp_std": 0.5987295614695453,
-        "lmp_min": 35.99999999999999,
+        "lmp_min": 36,
         "lmp_p50": 37.087,
         "lmp_max": 37.40499048069221,
         "price_load_ols": {
@@ -14329,41 +14354,41 @@
           "residual_dof": 8758,
           "coefficients": [
             32.155286226411654,
-            0.027384378965912753
+            0.02738437896591276
           ],
           "se_analytic": [
-            0.02380609231990906,
-            0.00014168429402387645
+            0.023806092319909065,
+            0.00014168429402387647
           ],
           "se_hc1_sandwich": [
-            0.019306713853180377,
-            0.00010509385519699103
+            0.019306713853188072,
+            0.00010509385519704285
           ],
           "se_newey_west_hac": [
-            0.030963384164357295,
-            0.00017124917559410076
+            0.030963384164371426,
+            0.00017124917559419522
           ],
           "t_stats": [
-            1045.0202036885044,
-            160.32604679754144
+            1045.0202036885235,
+            160.32604679754314
           ],
           "p_values": [
             0,
             0
           ],
-          "r_squared": 0.8100800787060791,
-          "adj_r_squared": 0.8100583933987836,
-          "f_stat": 37356.172438214555,
+          "r_squared": 0.8100800787060793,
+          "adj_r_squared": 0.8100583933987838,
+          "f_stat": 37356.17243821458,
           "f_p_value": 0,
-          "wald_chi2_stat": 25704.441281727446,
+          "wald_chi2_stat": 25704.441281727995,
           "wald_chi2_p_value": 0,
           "se_cluster_cr1": [
-            0.030770013931708043,
-            0.00017080430480827328
+            0.030770013931707477,
+            0.0001708043048082715
           ],
           "num_clusters": 365
         },
-        "elapsed_ms": 39.503958
+        "elapsed_ms": 4.5337499999999995
       }
     },
     "python_m4": {
@@ -18731,7 +18756,7 @@
           ]
         }
       },
-      "standard_grids_ms": 20.160416956059635,
+      "standard_grids_ms": 31.282666022889316,
       "parity": {
         "mode": "hourly_profile_dispatch",
         "input": "benchmarks/data/parity.csv",
@@ -18747,7 +18772,7 @@
         "lmp_min": 35.99999999999999,
         "lmp_p50": 37.08700000000001,
         "lmp_max": 37.40480107425174,
-        "elapsed_ms": 88.26808398589492,
+        "elapsed_ms": 96.240459010005,
         "price_load_ols": {
           "num_obs": 168,
           "num_params": 2,
@@ -18804,7 +18829,7 @@
         "lmp_min": 35.99999999999998,
         "lmp_p50": 37.087,
         "lmp_max": 37.40499048069221,
-        "elapsed_ms": 3553.8865419803187,
+        "elapsed_ms": 5375.1161670079455,
         "price_load_ols": {
           "num_obs": 8760,
           "num_params": 2,
@@ -18846,14 +18871,15 @@
           "num_clusters": 365
         },
         "runs_ms": [
-          3654.6757500618696,
-          3700.1566250110045,
-          3553.8865419803187
+          4588.883916963823,
+          4282.478666980751,
+          5375.1161670079455
         ],
-        "median_ms": 3654.6757500618696,
-        "min_ms": 3553.8865419803187,
-        "max_ms": 3700.1566250110045
+        "median_ms": 4588.883916963823,
+        "min_ms": 4282.478666980751,
+        "max_ms": 5375.1161670079455
       },
+      "scale_ms_median": 4588.883916963823,
       "eia_real": {
         "source_860": "/Volumes/m4ssd/rust-econ-fleet/real_data/eia_form860_generators_real.csv",
         "source_923": "/Volumes/m4ssd/rust-econ-fleet/real_data/eia_form923_gen_fuel_real.csv",
@@ -19179,24 +19205,32 @@
             "lp_iterations": 12
           }
         },
-        "elapsed_ms": 235.62475002836436
+        "elapsed_ms": 421.8452499480918
       },
-      "peak_rss_mb": 210032.0,
-      "total_elapsed_ms": 11253.393833059818
+      "peak_rss_mb": 216176.0,
+      "total_elapsed_ms": 14797.591583919711
     },
     "rust_ms5": {
       "input": "benchmarks/data/scale.csv",
       "threads": 18,
       "runs": 3,
-      "cold_ms": 39.052625,
+      "cold_ms": 3.9161250000000005,
       "warm_runs_ms": [
-        33.325667,
-        42.166792,
-        40.843875000000004
+        3.139667,
+        3.0927089999999997,
+        3.064
       ],
-      "median_ms": 40.843875000000004,
-      "min_ms": 33.325667,
-      "max_ms": 42.166792,
+      "median_ms": 3.0927089999999997,
+      "scale_ms_median": 3.0927089999999997,
+      "min_ms": 3.064,
+      "max_ms": 3.139667,
+      "threads_scaling": {
+        "threads_1": 1,
+        "threads_1_ms": 12.076542,
+        "threads_n": 18,
+        "threads_n_ms": 3.0927089999999997,
+        "speedup_vs_1t": 3.9048426476593825
+      },
       "estimates": {
         "mode": "hourly_profile_dispatch",
         "input": "benchmarks/data/scale.csv",
@@ -19210,7 +19244,7 @@
         "congested_hours": 2098,
         "load_weighted_lmp_mean": 36.78934686641216,
         "load_weighted_lmp_std": 0.5987295614695453,
-        "lmp_min": 35.99999999999999,
+        "lmp_min": 36,
         "lmp_p50": 37.087,
         "lmp_max": 37.40499048069221,
         "price_load_ols": {
@@ -19219,41 +19253,41 @@
           "residual_dof": 8758,
           "coefficients": [
             32.155286226411654,
-            0.027384378965912753
+            0.02738437896591276
           ],
           "se_analytic": [
-            0.02380609231990906,
-            0.00014168429402387645
+            0.023806092319909065,
+            0.00014168429402387647
           ],
           "se_hc1_sandwich": [
-            0.019306713853180377,
-            0.00010509385519699103
+            0.019306713853188072,
+            0.00010509385519704285
           ],
           "se_newey_west_hac": [
-            0.030963384164357295,
-            0.00017124917559410076
+            0.030963384164371426,
+            0.00017124917559419522
           ],
           "t_stats": [
-            1045.0202036885044,
-            160.3260467975407
+            1045.0202036885235,
+            160.32604679754314
           ],
           "p_values": [
             0,
             0
           ],
-          "r_squared": 0.8100800787060791,
-          "adj_r_squared": 0.8100583933987836,
-          "f_stat": 37356.172438214555,
+          "r_squared": 0.8100800787060793,
+          "adj_r_squared": 0.8100583933987838,
+          "f_stat": 37356.17243821458,
           "f_p_value": 0,
-          "wald_chi2_stat": 25704.441281727213,
+          "wald_chi2_stat": 25704.441281727995,
           "wald_chi2_p_value": 0,
           "se_cluster_cr1": [
-            0.030770013931708043,
-            0.00017080430480827407
+            0.030770013931707477,
+            0.0001708043048082715
           ],
           "num_clusters": 365
         },
-        "elapsed_ms": 40.710833
+        "elapsed_ms": 2.751208
       }
     }
   },

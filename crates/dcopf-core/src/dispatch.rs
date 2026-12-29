@@ -11,8 +11,8 @@ use std::thread;
 use std::time::Instant;
 
 use crate::dcopf::{
-    solve_multi_period_precomputed, solve_sc_dcopf_with_ctx, ContingencySpec, MultiPeriodConfig,
-    MultiPeriodProblem, ScDcOpfConfig, ScDcOpfContext, ScDcOpfWorkspace,
+    solve_multi_period_precomputed, solve_sc_dcopf_annual_hour, AnnualHourSummary, ContingencySpec,
+    MultiPeriodConfig, MultiPeriodProblem, ScDcOpfConfig, ScDcOpfContext, ScDcOpfWorkspace,
 };
 use crate::error::{DcopfError, Result};
 use crate::linalg::{
@@ -396,8 +396,64 @@ fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-/// Computes complete unbiased moment and quantile summary for a price series and load weights.
-fn summarize_lmp_series(values: &[f64], weights: &[f64]) -> Result<LmpMomentSummary> {
+/// Computes `(lo, hi, frac)` indices for Hyndman & Fan Type-7 quantile interpolation.
+#[inline]
+fn quantile_bounds(n: usize, p: f64) -> (usize, usize, f64) {
+    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    (lo, hi, pos - (lo as f64))
+}
+
+/// Selects `[p05, p50, p95, p99]` Hyndman & Fan Type-7 quantiles in place in $O(H)$ time.
+fn select_quantiles_in_place(scratch: &mut [f64]) -> [f64; 4] {
+    let n = scratch.len();
+    if n == 0 {
+        return [0.0; 4];
+    }
+    if n == 1 {
+        return [scratch[0]; 4];
+    }
+    let mut start = 0usize;
+    let mut last_lo = usize::MAX;
+    let mut last_v_lo = 0.0f64;
+    let mut last_v_hi = 0.0f64;
+    let mut q = [0.0f64; 4];
+    for (idx, &p) in [0.05f64, 0.50, 0.95, 0.99].iter().enumerate() {
+        let (lo, hi, frac) = quantile_bounds(n, p);
+        let (v_lo, v_hi) = if lo == last_lo {
+            (last_v_lo, last_v_hi)
+        } else {
+            let rel = lo - start;
+            let (_, v_lo_ref, right) = scratch[start..].select_nth_unstable_by(rel, f64::total_cmp);
+            let v_lo_val = *v_lo_ref;
+            let v_hi_val = if hi == lo {
+                v_lo_val
+            } else {
+                right
+                    .iter()
+                    .copied()
+                    .min_by(f64::total_cmp)
+                    .unwrap_or(v_lo_val)
+            };
+            start = lo + 1;
+            last_lo = lo;
+            last_v_lo = v_lo_val;
+            last_v_hi = v_hi_val;
+            (v_lo_val, v_hi_val)
+        };
+        q[idx] = v_lo + frac * (v_hi - v_lo);
+    }
+    q
+}
+
+/// Computes complete unbiased moment and quantile summary for a price series and load weights
+/// using $O(H)$ cascading `select_nth_unstable_by` order statistics (bit-identical to full sort).
+fn summarize_lmp_series_with_buf(
+    values: &[f64],
+    weights: &[f64],
+    scratch: &mut Vec<f64>,
+) -> Result<LmpMomentSummary> {
     let mut wf = WelfordStats::new();
     let mut wt = WeightedStats::new();
     for (&x, &w) in values.iter().zip(weights.iter()) {
@@ -426,8 +482,9 @@ fn summarize_lmp_series(values: &[f64], weights: &[f64]) -> Result<LmpMomentSumm
         0.0
     };
 
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    scratch.clear();
+    scratch.extend_from_slice(values);
+    let [p05, p50, p95, p99] = select_quantiles_in_place(scratch);
 
     Ok(LmpMomentSummary {
         time_weighted_mean: tw_mean,
@@ -437,10 +494,10 @@ fn summarize_lmp_series(values: &[f64], weights: &[f64]) -> Result<LmpMomentSumm
         skewness,
         excess_kurtosis,
         min: wf.min()?,
-        p05: quantile_sorted(&sorted, 0.05),
-        p50: quantile_sorted(&sorted, 0.50),
-        p95: quantile_sorted(&sorted, 0.95),
-        p99: quantile_sorted(&sorted, 0.99),
+        p05,
+        p50,
+        p95,
+        p99,
         max: wf.max()?,
     })
 }
@@ -581,7 +638,7 @@ fn circular_block_bootstrap_mean(
         boot_stats.push(mean_b)?;
     }
 
-    boot_means.sort_by(f64::total_cmp);
+    boot_means.sort_unstable_by(f64::total_cmp);
     let alpha = 1.0 - cfg.confidence_level;
     let lower = quantile_sorted(&boot_means, 0.5 * alpha);
     let upper = quantile_sorted(&boot_means, 1.0 - 0.5 * alpha);
@@ -595,17 +652,28 @@ fn circular_block_bootstrap_mean(
     })
 }
 
-/// Compact per-hour output transferred from worker threads to the main aggregator.
-struct HourOutcome {
-    production_cost: f64,
-    load_payment: f64,
-    congestion_rent: f64,
-    energy_served_mw: f64,
-    system_lmp: f64,
-    energy_price: f64,
+/// Flat contiguous per-chunk output transferred from worker threads to the main aggregator
+/// (eliminates per-hour `Vec` heap allocations across 8,760-hour parallel dispatch).
+struct FlatHourlyOutcomes {
+    summaries: Vec<AnnualHourSummary>,
     bus_lmps: Vec<f64>,
     dispatch_mw: Vec<f64>,
     binding: Vec<BindingConstraint>,
+    binding_ptr: Vec<usize>,
+}
+
+impl FlatHourlyOutcomes {
+    fn with_capacity(num_hours: usize, n: usize, g_count: usize) -> Self {
+        let mut binding_ptr = Vec::with_capacity(num_hours + 1);
+        binding_ptr.push(0);
+        Self {
+            summaries: Vec::with_capacity(num_hours),
+            bus_lmps: vec![0.0; num_hours * n],
+            dispatch_mw: vec![0.0; num_hours * g_count],
+            binding: Vec::with_capacity(num_hours / 2),
+            binding_ptr,
+        }
+    }
 }
 
 /// Executes parallel multi-hour (e.g., 8,760-hour) SC-DCOPF dispatch across CPU cores
@@ -653,10 +721,11 @@ pub fn run_annual_dispatch(
     let requested = config.num_threads.unwrap_or(avail_cpus).max(1);
     let threads_used = requested.min(h);
 
-    let hourly_outcomes: Vec<HourOutcome> = match config.mode {
+    let outcome_chunks: Vec<FlatHourlyOutcomes> = match config.mode {
         DispatchMode::IndependentHours => {
             let chunk_size = h.div_ceil(threads_used);
-            let mut chunk_results: Vec<Result<Vec<HourOutcome>>> = Vec::with_capacity(threads_used);
+            let mut chunk_results: Vec<Result<FlatHourlyOutcomes>> =
+                Vec::with_capacity(threads_used);
             let num_branches = ptdf.matrix.nrows();
 
             thread::scope(|scope| {
@@ -674,39 +743,32 @@ pub fn run_annual_dispatch(
                     let dem_slice = &profile.nodal_demand_mw[h_start..h_end];
                     let av_slice = &profile.gen_availability[h_start..h_end];
 
-                    handles.push(scope.spawn(move || -> Result<Vec<HourOutcome>> {
-                        let mut local = Vec::with_capacity(h_end - h_start);
+                    handles.push(scope.spawn(move || -> Result<FlatHourlyOutcomes> {
+                        let chunk_len = h_end - h_start;
+                        let mut local = FlatHourlyOutcomes::with_capacity(chunk_len, n, g_count);
                         let mut ws = ScDcOpfWorkspace::new(n, num_branches);
-                        for idx in 0..(h_end - h_start) {
-                            let sol = solve_sc_dcopf_with_ctx(
+                        let mut hour_lmp_buf = vec![0.0f64; n];
+                        for idx in 0..chunk_len {
+                            let disp_dst =
+                                &mut local.dispatch_mw[idx * g_count..(idx + 1) * g_count];
+                            let summary = solve_sc_dcopf_annual_hour(
                                 grid,
                                 ptdf_ref,
                                 lodf_ref,
                                 ctx_ref,
-                                Some(&dem_slice[idx]),
-                                Some(&av_slice[idx]),
+                                &dem_slice[idx],
+                                &av_slice[idx],
                                 cfg_ref,
                                 &mut ws,
+                                &mut hour_lmp_buf,
+                                disp_dst,
+                                &mut local.binding,
                             )?;
-                            let served: f64 = dem_slice[idx]
-                                .iter()
-                                .zip(sol.load_shed_mw.iter())
-                                .map(|(&pd, &sh)| pd - sh)
-                                .sum();
-                            local.push(HourOutcome {
-                                production_cost: sol.total_cost,
-                                load_payment: sol.lmp.settlement.total_load_payment,
-                                congestion_rent: sol
-                                    .lmp
-                                    .settlement
-                                    .merchandising_surplus_settlement,
-                                energy_served_mw: served,
-                                system_lmp: sol.lmp.load_weighted_lmp,
-                                energy_price: sol.lmp.system_energy_price,
-                                bus_lmps: sol.lmp.bus_lmps.iter().map(|b| b.total).collect(),
-                                dispatch_mw: sol.dispatch_mw,
-                                binding: sol.binding_constraints,
-                            });
+                            for (b, &lmp_val) in hour_lmp_buf.iter().enumerate() {
+                                local.bus_lmps[b * chunk_len + idx] = lmp_val;
+                            }
+                            local.summaries.push(summary);
+                            local.binding_ptr.push(local.binding.len());
                         }
                         Ok(local)
                     }));
@@ -723,11 +785,11 @@ pub fn run_annual_dispatch(
                 }
             });
 
-            let mut all = Vec::with_capacity(h);
+            let mut chunks = Vec::with_capacity(chunk_results.len());
             for chunk in chunk_results {
-                all.extend(chunk?);
+                chunks.push(chunk?);
             }
-            all
+            chunks
         }
         DispatchMode::RollingHorizonBlocks {
             block_hours,
@@ -758,7 +820,8 @@ pub fn run_annual_dispatch(
             // Chain rolling-horizon blocks sequentially with exact terminal generator dispatch
             // and storage state-of-charge handover so inter-block physical continuity holds
             // and results are strictly invariant to `num_threads` (reusing precomputed PTDF/LODF).
-            let mut all = Vec::with_capacity(h);
+            let mut flat = FlatHourlyOutcomes::with_capacity(h, n, g_count);
+            let mut out_idx = 0usize;
             let mut prev_dispatch: Option<Vec<f64>> = None;
             let mut prev_soc: Option<Vec<f64>> = None;
             for &(s, commit_end, horizon_end) in &blocks {
@@ -780,7 +843,6 @@ pub fn run_annual_dispatch(
                 let commit_len = commit_end - s;
                 for t in 0..commit_len {
                     let lmp = &sol.hourly_lmps[t];
-                    // Net energy served equals total generator + net storage injection.
                     let gen_sum: f64 = sol.dispatch_mw[t].iter().sum();
                     let st_net: f64 = sol.storage_discharge_mw[t]
                         .iter()
@@ -788,17 +850,22 @@ pub fn run_annual_dispatch(
                         .map(|(&dis, &ch)| dis - ch)
                         .sum();
                     let served = gen_sum + st_net;
-                    all.push(HourOutcome {
+                    flat.summaries.push(AnnualHourSummary {
                         production_cost: lmp.settlement.total_production_cost,
                         load_payment: lmp.settlement.total_load_payment,
                         congestion_rent: lmp.settlement.merchandising_surplus_settlement,
                         energy_served_mw: served,
                         system_lmp: lmp.load_weighted_lmp,
                         energy_price: lmp.system_energy_price,
-                        bus_lmps: lmp.bus_lmps.iter().map(|b| b.total).collect(),
-                        dispatch_mw: sol.dispatch_mw[t].clone(),
-                        binding: lmp.binding_constraints.clone(),
                     });
+                    for (b, br) in lmp.bus_lmps.iter().enumerate() {
+                        flat.bus_lmps[b * h + out_idx] = br.total;
+                    }
+                    flat.dispatch_mw[out_idx * g_count..(out_idx + 1) * g_count]
+                        .copy_from_slice(&sol.dispatch_mw[t]);
+                    flat.binding.extend_from_slice(&lmp.binding_constraints);
+                    flat.binding_ptr.push(flat.binding.len());
+                    out_idx += 1;
                 }
                 if commit_len > 0 {
                     prev_dispatch = Some(sol.dispatch_mw[commit_len - 1].clone());
@@ -807,11 +874,11 @@ pub fn run_annual_dispatch(
                     }
                 }
             }
-            all
+            vec![flat]
         }
     };
 
-    // Aggregate annual totals with Neumaier compensated summation.
+    // Aggregate annual totals with Neumaier compensated summation in exact deterministic hour order.
     let mut tot_cost = NeumaierSum::new();
     let mut tot_load_pay = NeumaierSum::new();
     let mut tot_cong_rent = NeumaierSum::new();
@@ -824,11 +891,7 @@ pub fn run_annual_dispatch(
     let mut hourly_congestion_rent = Vec::with_capacity(h);
     let mut hourly_total_load = Vec::with_capacity(h);
 
-    let mut bus_lmp_series: Vec<Vec<f64>> = vec![Vec::with_capacity(h); n];
-    let mut bus_load_series: Vec<Vec<f64>> = vec![Vec::with_capacity(h); n];
-
-    let bus_map = grid.bus_index_map()?;
-    let gen_bus_idx: Vec<usize> = active_gens.iter().map(|g| bus_map[&g.bus_id]).collect();
+    let gen_bus_idx = &sc_ctx.gen_bus_idx;
     let is_renewable: Vec<bool> = active_gens
         .iter()
         .map(|g| {
@@ -845,87 +908,221 @@ pub fn run_annual_dispatch(
     let mut gen_rev = vec![NeumaierSum::new(); g_count];
     let mut gen_cost = vec![NeumaierSum::new(); g_count];
 
-    // Map (monitored, contingency) -> (binding_hours, sum_abs_mu, sum_rent)
+    // Flat base-case congestion accumulator (zero HashMap lookups) + fallback map for N-1 cuts.
+    let num_branches = ptdf.matrix.nrows();
+    let mut base_cong: Vec<(usize, NeumaierSum, NeumaierSum)> =
+        vec![(0, NeumaierSum::new(), NeumaierSum::new()); num_branches];
     let mut cong_map: HashMap<(usize, Option<usize>), (usize, NeumaierSum, NeumaierSum)> =
         HashMap::new();
     let mut otdf_rent_buf = vec![0.0; n];
 
-    for (t, out) in hourly_outcomes.iter().enumerate() {
-        tot_cost.add(out.production_cost);
-        tot_load_pay.add(out.load_payment);
-        tot_cong_rent.add(out.congestion_rent);
-        tot_energy_served.add(out.energy_served_mw);
+    let mut t = 0usize;
+    for chunk in &outcome_chunks {
+        let chunk_len = chunk.summaries.len();
+        for local_i in 0..chunk_len {
+            let out = chunk.summaries[local_i];
+            let dispatch_mw = &chunk.dispatch_mw[local_i * g_count..(local_i + 1) * g_count];
+            let b_start = chunk.binding_ptr[local_i];
+            let b_end = chunk.binding_ptr[local_i + 1];
+            let binding = &chunk.binding[b_start..b_end];
 
-        hourly_system_lmp.push(out.system_lmp);
-        hourly_energy_price.push(out.energy_price);
-        hourly_congestion_rent.push(out.congestion_rent);
-        hourly_total_load.push(out.energy_served_mw);
+            tot_cost.add(out.production_cost);
+            tot_load_pay.add(out.load_payment);
+            tot_cong_rent.add(out.congestion_rent);
+            tot_energy_served.add(out.energy_served_mw);
 
-        for i in 0..n {
-            bus_lmp_series[i].push(out.bus_lmps[i]);
-            bus_load_series[i].push(profile.nodal_demand_mw[t][i].max(0.0));
-        }
+            hourly_system_lmp.push(out.system_lmp);
+            hourly_energy_price.push(out.energy_price);
+            hourly_congestion_rent.push(out.congestion_rent);
+            hourly_total_load.push(out.energy_served_mw);
 
-        for g_idx in 0..g_count {
-            let pg = out.dispatch_mw[g_idx];
-            let gen = active_gens[g_idx];
-            gen_mwh[g_idx].add(pg);
-            gen_rev[g_idx].add(out.bus_lmps[gen_bus_idx[g_idx]] * pg);
-            gen_cost[g_idx].add(gen.cost.evaluate(pg, gen.p_min_mw));
-            if is_renewable[g_idx] {
-                let avail_mw = gen.p_max_mw * profile.gen_availability[t][g_idx];
-                tot_curtailment.add((avail_mw - pg).max(0.0));
+            let avail_t = &profile.gen_availability[t];
+            for g_idx in 0..g_count {
+                let pg = dispatch_mw[g_idx];
+                let gen = active_gens[g_idx];
+                gen_mwh[g_idx].add(pg);
+                gen_rev[g_idx].add(chunk.bus_lmps[gen_bus_idx[g_idx] * chunk_len + local_i] * pg);
+                gen_cost[g_idx].add(gen.cost.evaluate(pg, gen.p_min_mw));
+                if is_renewable[g_idx] {
+                    let avail_mw = gen.p_max_mw * avail_t[g_idx];
+                    tot_curtailment.add((avail_mw - pg).max(0.0));
+                }
             }
-        }
 
-        let mut any_binding = false;
-        for bc in &out.binding {
-            let mu_abs = bc.mu_pos + bc.mu_neg;
-            if mu_abs > 1e-9 {
-                any_binding = true;
-                let entry = cong_map
-                    .entry((bc.monitored_branch, bc.contingency_branch))
-                    .or_insert_with(|| (0, NeumaierSum::new(), NeumaierSum::new()));
-                entry.0 += 1;
-                entry.1.add(mu_abs);
-                let f_eff = match bc.contingency_branch {
-                    None => {
-                        let h_row = ptdf.matrix.row_slice(bc.monitored_branch)?;
-                        bc.flow_mw - ptdf.f_shift_mw[bc.monitored_branch]
-                            + dot_unrolled4(h_row, &ptdf.p_shift_mw)
-                    }
-                    Some(k) => {
-                        if let Some(ref lmat) = lodf {
-                            let lodf_lk = lmat.otdf_row_into(
-                                &ptdf,
-                                bc.monitored_branch,
-                                k,
-                                &mut otdf_rent_buf,
-                            )?;
-                            let f_sh =
-                                ptdf.f_shift_mw[bc.monitored_branch] + lodf_lk * ptdf.f_shift_mw[k];
-                            bc.flow_mw - f_sh + dot_unrolled4(&otdf_rent_buf, &ptdf.p_shift_mw)
-                        } else {
-                            bc.flow_mw
+            let mut any_binding = false;
+            for bc in binding {
+                let mu_abs = bc.mu_pos + bc.mu_neg;
+                if mu_abs > 1e-9 {
+                    any_binding = true;
+                    match bc.contingency_branch {
+                        None => {
+                            let h_row = ptdf.matrix.row_slice(bc.monitored_branch)?;
+                            let f_eff = bc.flow_mw - ptdf.f_shift_mw[bc.monitored_branch]
+                                + dot_unrolled4(h_row, &ptdf.p_shift_mw);
+                            let entry = &mut base_cong[bc.monitored_branch];
+                            entry.0 += 1;
+                            entry.1.add(mu_abs);
+                            entry.2.add((bc.mu_pos - bc.mu_neg) * f_eff);
+                        }
+                        Some(k) => {
+                            let entry = cong_map
+                                .entry((bc.monitored_branch, Some(k)))
+                                .or_insert_with(|| (0, NeumaierSum::new(), NeumaierSum::new()));
+                            entry.0 += 1;
+                            entry.1.add(mu_abs);
+                            let f_eff = if let Some(ref lmat) = lodf {
+                                let lodf_lk = lmat.otdf_row_into(
+                                    &ptdf,
+                                    bc.monitored_branch,
+                                    k,
+                                    &mut otdf_rent_buf,
+                                )?;
+                                let f_sh = ptdf.f_shift_mw[bc.monitored_branch]
+                                    + lodf_lk * ptdf.f_shift_mw[k];
+                                bc.flow_mw - f_sh + dot_unrolled4(&otdf_rent_buf, &ptdf.p_shift_mw)
+                            } else {
+                                bc.flow_mw
+                            };
+                            entry.2.add((bc.mu_pos - bc.mu_neg) * f_eff);
                         }
                     }
-                };
-                entry.2.add((bc.mu_pos - bc.mu_neg) * f_eff);
+                }
             }
-        }
-        if any_binding {
-            congested_hours += 1;
+            if any_binding {
+                congested_hours += 1;
+            }
+            t += 1;
         }
     }
 
-    let system_lmp_moments = summarize_lmp_series(&hourly_system_lmp, &hourly_total_load)?;
-    let mut bus_lmp_moments = Vec::with_capacity(n);
-    for i in 0..n {
-        bus_lmp_moments.push(summarize_lmp_series(
-            &bus_lmp_series[i],
-            &bus_load_series[i],
-        )?);
-    }
+    let summarize_bus_from_chunks =
+        |b: usize, scratch: &mut Vec<f64>| -> Result<LmpMomentSummary> {
+            let mut wf = WelfordStats::new();
+            let mut wt = WeightedStats::new();
+            scratch.clear();
+            let mut hour_base = 0usize;
+            for chunk in &outcome_chunks {
+                let clen = chunk.summaries.len();
+                let vals = &chunk.bus_lmps[b * clen..(b + 1) * clen];
+                for (li, &x) in vals.iter().enumerate() {
+                    wf.push(x)?;
+                    let w = profile.nodal_demand_mw[hour_base + li][b];
+                    if w > 0.0 {
+                        wt.push(x, w)?;
+                    }
+                }
+                scratch.extend_from_slice(vals);
+                hour_base += clen;
+            }
+            let tw_mean = wf.mean()?;
+            let tw_std = if wf.count() >= 2 {
+                wf.sample_std_dev()?
+            } else {
+                0.0
+            };
+            let lw_mean = wt.mean().unwrap_or(tw_mean);
+            let lw_std = wt.unbiased_variance().map(f64::sqrt).unwrap_or(0.0);
+            let skewness = if wf.count() >= 3 {
+                wf.sample_skewness()?
+            } else {
+                0.0
+            };
+            let excess_kurtosis = if wf.count() >= 4 {
+                wf.sample_excess_kurtosis()?
+            } else {
+                0.0
+            };
+            let [p05, p50, p95, p99] = select_quantiles_in_place(scratch);
+            Ok(LmpMomentSummary {
+                time_weighted_mean: tw_mean,
+                time_weighted_std_dev: tw_std,
+                load_weighted_mean: lw_mean,
+                load_weighted_std_dev: lw_std,
+                skewness,
+                excess_kurtosis,
+                min: wf.min()?,
+                p05,
+                p50,
+                p95,
+                p99,
+                max: wf.max()?,
+            })
+        };
+
+    let (system_lmp_moments, bus_lmp_moments) = if threads_used > 1 && n >= 4 && h >= 128 {
+        let total_series = n + 1;
+        let workers = threads_used.min(total_series);
+        let chunk = total_series.div_ceil(workers);
+        let mut results: Vec<Result<(usize, Vec<LmpMomentSummary>)>> = Vec::with_capacity(workers);
+        let sys_lmp_ref = &hourly_system_lmp;
+        let sys_load_ref = &hourly_total_load;
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for tid in 0..workers {
+                let s_start = tid * chunk;
+                if s_start >= total_series {
+                    break;
+                }
+                let s_end = (s_start + chunk).min(total_series);
+                handles.push(
+                    scope.spawn(move || -> Result<(usize, Vec<LmpMomentSummary>)> {
+                        let mut scratch = Vec::with_capacity(h);
+                        let mut local = Vec::with_capacity(s_end - s_start);
+                        for idx in s_start..s_end {
+                            let summary = if idx == 0 {
+                                summarize_lmp_series_with_buf(
+                                    sys_lmp_ref,
+                                    sys_load_ref,
+                                    &mut scratch,
+                                )?
+                            } else {
+                                summarize_bus_from_chunks(idx - 1, &mut scratch)?
+                            };
+                            local.push(summary);
+                        }
+                        Ok((s_start, local))
+                    }),
+                );
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => results.push(res),
+                    Err(_) => results.push(Err(DcopfError::NumericalFailure {
+                        context: "run_annual_dispatch bus_moments worker panicked",
+                        residual: f64::NAN,
+                    })),
+                }
+            }
+        });
+        let mut sys_m: Option<LmpMomentSummary> = None;
+        let mut bus_m = Vec::with_capacity(n);
+        for chunk_res in results {
+            let (s_start, local) = chunk_res?;
+            for (offset, item) in local.into_iter().enumerate() {
+                if s_start + offset == 0 {
+                    sys_m = Some(item);
+                } else {
+                    bus_m.push(item);
+                }
+            }
+        }
+        (
+            sys_m.ok_or(DcopfError::NumericalFailure {
+                context: "run_annual_dispatch missing system moments",
+                residual: f64::NAN,
+            })?,
+            bus_m,
+        )
+    } else {
+        let mut scratch = Vec::with_capacity(h);
+        let sys_m =
+            summarize_lmp_series_with_buf(&hourly_system_lmp, &hourly_total_load, &mut scratch)?;
+        let mut bus_m = Vec::with_capacity(n);
+        for i in 0..n {
+            bus_m.push(summarize_bus_from_chunks(i, &mut scratch)?);
+        }
+        (sys_m, bus_m)
+    };
 
     let (system_lmp_ci, congestion_rent_ci) = match config.bootstrap {
         Some(ref bcfg) => (
@@ -967,19 +1164,30 @@ pub fn run_annual_dispatch(
         });
     }
 
-    let mut congestion_frequencies: Vec<CongestionFrequency> = cong_map
-        .into_iter()
-        .map(
-            |((mon, cont), (cnt, mu_sum, rent_sum))| CongestionFrequency {
+    let mut congestion_frequencies: Vec<CongestionFrequency> =
+        Vec::with_capacity(base_cong.len().min(8) + cong_map.len());
+    for (mon, (cnt, mu_sum, rent_sum)) in base_cong.into_iter().enumerate() {
+        if cnt > 0 {
+            congestion_frequencies.push(CongestionFrequency {
                 monitored_branch: mon,
-                contingency_branch: cont,
+                contingency_branch: None,
                 binding_hours: cnt,
                 binding_fraction: (cnt as f64) / (h as f64),
                 mean_binding_shadow_price: mu_sum.total() / (cnt as f64),
                 total_congestion_rent: rent_sum.total(),
-            },
-        )
-        .collect();
+            });
+        }
+    }
+    for ((mon, cont), (cnt, mu_sum, rent_sum)) in cong_map {
+        congestion_frequencies.push(CongestionFrequency {
+            monitored_branch: mon,
+            contingency_branch: cont,
+            binding_hours: cnt,
+            binding_fraction: (cnt as f64) / (h as f64),
+            mean_binding_shadow_price: mu_sum.total() / (cnt as f64),
+            total_congestion_rent: rent_sum.total(),
+        });
+    }
     congestion_frequencies.sort_by(|a, b| {
         b.binding_hours
             .cmp(&a.binding_hours)
@@ -1123,15 +1331,52 @@ pub fn estimate_ols_inference(
         se_analytic.push(v_jj.sqrt());
     }
 
-    // Meat 1: HC1 Huber-White sum_i e_i^2 x_i x_i^T * (n / (n - k)).
+    // Precompute contiguous score matrix Xe = diag(resid) * X once for HC1, HAC, and CR1 meats.
+    let x_raw = x_design.as_slice();
     let hc1_scale = (n as f64) / (dof as f64);
-    let mut meat_hc = vec![0.0; k * k];
+    let mut xe = vec![0.0f64; n * k];
     for (i, &ri) in resid.iter().enumerate() {
-        let row = x_design.row_slice(i)?;
-        let w = hc1_scale * ri * ri;
+        let x_row = &x_raw[i * k..(i + 1) * k];
+        let xe_row = &mut xe[i * k..(i + 1) * k];
+        for j in 0..k {
+            xe_row[j] = x_row[j] * ri;
+        }
+    }
+
+    // Meat 1: HC1 Huber-White sum_i (x_i e_i)(x_i e_i)^T * (n / (n - k)).
+    let mut meat_hc = vec![0.0; k * k];
+    if k == 2 {
+        let mut s00 = 0.0f64;
+        let mut s01 = 0.0f64;
+        let mut s11 = 0.0f64;
+        let mut chunks = xe.chunks_exact(8);
+        for c in &mut chunks {
+            s00 += c[0] * c[0] + c[2] * c[2] + c[4] * c[4] + c[6] * c[6];
+            s01 += c[0] * c[1] + c[2] * c[3] + c[4] * c[5] + c[6] * c[7];
+            s11 += c[1] * c[1] + c[3] * c[3] + c[5] * c[5] + c[7] * c[7];
+        }
+        for pair in chunks.remainder().chunks_exact(2) {
+            s00 += pair[0] * pair[0];
+            s01 += pair[0] * pair[1];
+            s11 += pair[1] * pair[1];
+        }
+        meat_hc[0] = hc1_scale * s00;
+        meat_hc[1] = hc1_scale * s01;
+        meat_hc[2] = hc1_scale * s01;
+        meat_hc[3] = hc1_scale * s11;
+    } else {
+        for i in 0..n {
+            let row = &xe[i * k..(i + 1) * k];
+            for a in 0..k {
+                let s_a = hc1_scale * row[a];
+                for b in a..k {
+                    meat_hc[a * k + b] += s_a * row[b];
+                }
+            }
+        }
         for a in 0..k {
-            for b in 0..k {
-                meat_hc[a * k + b] += w * row[a] * row[b];
+            for b in (a + 1)..k {
+                meat_hc[b * k + a] = meat_hc[a * k + b];
             }
         }
     }
@@ -1145,17 +1390,65 @@ pub fn estimate_ols_inference(
     // Meat 2: Newey-West Bartlett-kernel HAC (lags l = 1..=L) with n / (n - k) finite-sample factor.
     let max_lag = hac_max_lag.min(n - 1);
     let mut meat_hac = meat_hc_mat.as_slice().to_vec(); // starts at lag 0 (already scaled by n/(n-k))
-    for lag in 1..=max_lag {
-        let bartlett = 1.0 - (lag as f64) / ((max_lag + 1) as f64);
-        let weight_factor = hc1_scale * bartlett;
-        for t in lag..n {
-            let xt_cur = x_design.row_slice(t)?;
-            let xt_lag = x_design.row_slice(t - lag)?;
-            let ee = weight_factor * resid[t] * resid[t - lag];
-            for a in 0..k {
-                for b in 0..k {
-                    meat_hac[a * k + b] += ee * (xt_cur[a] * xt_lag[b] + xt_lag[a] * xt_cur[b]);
+    if k == 2 {
+        let mut h00 = meat_hac[0];
+        let mut h01 = meat_hac[1];
+        let mut h11 = meat_hac[3];
+        for lag in 1..=max_lag {
+            let bartlett = 1.0 - (lag as f64) / ((max_lag + 1) as f64);
+            let w = hc1_scale * bartlett;
+            let mut g00 = 0.0f64;
+            let mut g01_sym = 0.0f64;
+            let mut g11 = 0.0f64;
+            let mut t = lag;
+            while t + 4 <= n {
+                let cur = &xe[t * 2..t * 2 + 8];
+                let prev = &xe[(t - lag) * 2..(t - lag) * 2 + 8];
+                g00 += cur[0] * prev[0] + cur[2] * prev[2] + cur[4] * prev[4] + cur[6] * prev[6];
+                g01_sym += (cur[0] * prev[1] + prev[0] * cur[1])
+                    + (cur[2] * prev[3] + prev[2] * cur[3])
+                    + (cur[4] * prev[5] + prev[4] * cur[5])
+                    + (cur[6] * prev[7] + prev[6] * cur[7]);
+                g11 += cur[1] * prev[1] + cur[3] * prev[3] + cur[5] * prev[5] + cur[7] * prev[7];
+                t += 4;
+            }
+            while t < n {
+                let c0 = xe[t * 2];
+                let c1 = xe[t * 2 + 1];
+                let p0 = xe[(t - lag) * 2];
+                let p1 = xe[(t - lag) * 2 + 1];
+                g00 += c0 * p0;
+                g01_sym += c0 * p1 + p0 * c1;
+                g11 += c1 * p1;
+                t += 1;
+            }
+            h00 += w * (2.0 * g00);
+            h01 += w * g01_sym;
+            h11 += w * (2.0 * g11);
+        }
+        meat_hac[0] = h00;
+        meat_hac[1] = h01;
+        meat_hac[2] = h01;
+        meat_hac[3] = h11;
+    } else {
+        for lag in 1..=max_lag {
+            let bartlett = 1.0 - (lag as f64) / ((max_lag + 1) as f64);
+            let weight_factor = hc1_scale * bartlett;
+            for t in lag..n {
+                let xt_cur = &xe[t * k..(t + 1) * k];
+                let xt_lag = &xe[(t - lag) * k..(t - lag + 1) * k];
+                for a in 0..k {
+                    let ca = xt_cur[a];
+                    let la = xt_lag[a];
+                    for b in a..k {
+                        meat_hac[a * k + b] += weight_factor * (ca * xt_lag[b] + la * xt_cur[b]);
+                    }
                 }
+            }
+        }
+        for a in 0..k {
+            for b in (a + 1)..k {
+                meat_hac[b * k + a] = meat_hac[a * k + b];
             }
         }
     }
@@ -1166,22 +1459,29 @@ pub fn estimate_ols_inference(
         se_newey_west_hac.push(v_hac.get(j, j)?.max(0.0).sqrt());
     }
 
-    // Meat 3: Optional CR1 cluster-robust sandwich covariance.
+    // Meat 3: Optional CR1 cluster-robust sandwich covariance (flat contiguous score arena).
     let mut num_clusters_opt = None;
     let mut v_cluster_opt: Option<DenseMatrix> = None;
     let se_cluster_cr1 = if let Some(cids) = cluster_ids {
-        let mut cluster_scores: HashMap<usize, Vec<f64>> = HashMap::new();
-        for i in 0..n {
-            let entry = cluster_scores
-                .entry(cids[i])
-                .or_insert_with(|| vec![0.0; k]);
-            let row = x_design.row_slice(i)?;
-            let ei = resid[i];
+        let mut cluster_idx_map: HashMap<usize, usize> = HashMap::new();
+        let mut cluster_scores: Vec<f64> = Vec::new();
+        for (i, &cid) in cids.iter().enumerate() {
+            let g_id = match cluster_idx_map.get(&cid) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = cluster_idx_map.len();
+                    cluster_idx_map.insert(cid, idx);
+                    cluster_scores.resize((idx + 1) * k, 0.0);
+                    idx
+                }
+            };
+            let row = &xe[i * k..(i + 1) * k];
+            let dst = &mut cluster_scores[g_id * k..(g_id + 1) * k];
             for j in 0..k {
-                entry[j] += row[j] * ei;
+                dst[j] += row[j];
             }
         }
-        let g_clust = cluster_scores.len();
+        let g_clust = cluster_idx_map.len();
         if g_clust < 2 {
             return Err(DcopfError::InsufficientSampleSize {
                 statistic: "cluster_cr1_se (clusters)",
@@ -1193,11 +1493,18 @@ pub fn estimate_ols_inference(
         let cr1_scale =
             ((g_clust as f64) / ((g_clust - 1) as f64)) * (((n - 1) as f64) / (dof as f64));
         let mut meat_cl = vec![0.0; k * k];
-        for score in cluster_scores.values() {
+        for g_id in 0..g_clust {
+            let score = &cluster_scores[g_id * k..(g_id + 1) * k];
             for a in 0..k {
-                for b in 0..k {
-                    meat_cl[a * k + b] += cr1_scale * score[a] * score[b];
+                let w_sa = cr1_scale * score[a];
+                for b in a..k {
+                    meat_cl[a * k + b] += w_sa * score[b];
                 }
+            }
+        }
+        for a in 0..k {
+            for b in (a + 1)..k {
+                meat_cl[b * k + a] = meat_cl[a * k + b];
             }
         }
         let meat_cl_mat = DenseMatrix::from_row_major(k, k, meat_cl)?;
@@ -1312,7 +1619,7 @@ pub fn analyze_annual_price_load_econometrics(
     let mut x_data = Vec::with_capacity(h * 2);
     let mut day_clusters = Vec::with_capacity(h);
     for t in 0..h {
-        let load_t: f64 = profile.nodal_demand_mw[t].iter().sum();
+        let load_t = sum_unrolled4(&profile.nodal_demand_mw[t]);
         x_data.push(1.0);
         x_data.push(load_t);
         day_clusters.push(t / 24);

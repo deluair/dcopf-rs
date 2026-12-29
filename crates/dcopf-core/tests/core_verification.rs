@@ -1475,3 +1475,108 @@ fn io_csv_rfc4180_json_and_real_eia_fleet_calibration() {
         }
     }
 }
+
+#[test]
+fn linalg_blocked_dense_kernels_above_64x64_ieee754_parity() {
+    // Exercise every >64x64 blocked/tiled kernel: matmul, cholesky, solve_cholesky,
+    // solve_lu, and Compact-WY blocked Householder QR + tiled R^{-1} R^{-T}.
+    let n = 80usize;
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(2026_6480);
+
+    // Build well-conditioned SPD matrix A = B^T B + 20 * I_n (80x80) and general B (80x80).
+    let mut b_data = vec![0.0; n * n];
+    for v in &mut b_data {
+        *v = rng.next_standard_normal() * 0.25;
+    }
+    let b_mat = DenseMatrix::from_row_major(n, n, b_data).unwrap();
+    let bt = b_mat.transpose();
+    let mut a_spd = bt.matmul(&b_mat).unwrap();
+    for i in 0..n {
+        let diag = a_spd.get(i, i).unwrap() + 20.0;
+        a_spd.set(i, i, diag).unwrap();
+    }
+
+    // 1. Verify blocked matmul against naive scalar O(n^3) reference.
+    let c_blocked = a_spd.matmul(&b_mat).unwrap();
+    let mut max_mm_err = 0.0f64;
+    for i in 0..n {
+        for j in 0..n {
+            let mut ref_sum = NeumaierSum::new();
+            for k in 0..n {
+                ref_sum.add(a_spd.get(i, k).unwrap() * b_mat.get(k, j).unwrap());
+            }
+            max_mm_err = max_mm_err.max((c_blocked.get(i, j).unwrap() - ref_sum.total()).abs());
+        }
+    }
+    assert!(
+        max_mm_err <= 1e-11,
+        "80x80 blocked matmul max error = {max_mm_err:.3e}"
+    );
+
+    // 2. Verify blocked Cholesky L * L^T == A and solve_cholesky.
+    let l = a_spd.cholesky().unwrap();
+    let llt = l.matmul(&l.transpose()).unwrap();
+    let mut max_chol_err = 0.0f64;
+    for i in 0..n {
+        for j in 0..n {
+            max_chol_err =
+                max_chol_err.max((llt.get(i, j).unwrap() - a_spd.get(i, j).unwrap()).abs());
+        }
+    }
+    assert!(
+        max_chol_err <= 1e-11,
+        "80x80 blocked Cholesky L*L^T max error = {max_chol_err:.3e}"
+    );
+
+    let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
+    let rhs = a_spd.matvec(&x_true).unwrap();
+    let x_chol = a_spd.solve_cholesky(&rhs).unwrap();
+    let x_lu = a_spd.solve_lu(&rhs).unwrap();
+    for i in 0..n {
+        assert_close(
+            x_chol[i],
+            x_true[i],
+            1e-11,
+            1e-11,
+            "80x80 blocked Cholesky solve",
+        );
+        assert_close(x_lu[i], x_true[i], 1e-11, 1e-11, "80x80 blocked LU solve");
+    }
+
+    // 3. Verify Compact-WY blocked Householder QR + tiled (X^T X)^{-1} on 160x72 tall matrix.
+    let m_qr = 160usize;
+    let n_qr = 72usize;
+    let mut x_data = vec![0.0; m_qr * n_qr];
+    for i in 0..m_qr {
+        for j in 0..n_qr {
+            x_data[i * n_qr + j] =
+                rng.next_standard_normal() * 0.3 + if i == j { 4.0 } else { 0.0 };
+        }
+    }
+    let x_tall = DenseMatrix::from_row_major(m_qr, n_qr, x_data).unwrap();
+    let beta_true: Vec<f64> = (0..n_qr).map(|j| ((j as f64) * 0.21).cos()).collect();
+    let y_exact = x_tall.matvec(&beta_true).unwrap();
+    let (beta_hat, xtx_inv) = x_tall.qr_solve_and_xtx_inv(&y_exact).unwrap();
+    for j in 0..n_qr {
+        assert_close(
+            beta_hat[j],
+            beta_true[j],
+            1e-11,
+            1e-11,
+            "160x72 blocked QR beta",
+        );
+    }
+    let xtx = x_tall.transpose().matmul(&x_tall).unwrap();
+    let eye_check = xtx.matmul(&xtx_inv).unwrap();
+    let mut max_eye_err = 0.0f64;
+    for i in 0..n_qr {
+        for j in 0..n_qr {
+            let target = if i == j { 1.0 } else { 0.0 };
+            max_eye_err = max_eye_err.max((eye_check.get(i, j).unwrap() - target).abs());
+        }
+    }
+    assert!(
+        max_eye_err <= 1e-11,
+        "160x72 blocked QR (X^T X) * (X^T X)^-1 max error = {max_eye_err:.3e}"
+    );
+}

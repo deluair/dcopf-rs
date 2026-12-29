@@ -59,6 +59,17 @@ enum Command {
         n1: bool,
         seed: u64,
     },
+    ScaleBench {
+        input: Option<PathBuf>,
+        eia923: Option<PathBuf>,
+        output: Option<PathBuf>,
+        grid: Option<StandardGrid>,
+        hours: Option<usize>,
+        runs: usize,
+        thread_list: Vec<usize>,
+        n1: bool,
+        seed: u64,
+    },
     Demo {
         threads: Option<usize>,
     },
@@ -91,15 +102,16 @@ fn print_usage() {
          USAGE:\n\
            dcopf <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
-           estimate  Run main DC-OPF / EIA / annual dispatch / econometric estimator on CSV data\n\
-           parity    Run exact IEEE 14/30 + optional CSV parity verification suite\n\
-           bench     Run cold + warm end-to-end timing benchmark and report median ms\n\
-           demo      Run self-contained synthetic IEEE 14/30/300 + 8,760h demonstration\n\
-           ptdf      Compute exact sparse PTDF (and optional N-1 LODF) matrices\n\
-           solve     Solve single-period DC-OPF or N-1 Security-Constrained DC-OPF\n\
-           annual    Run parallel multi-hour (default 8,760h) annual grid dispatch\n\
-           version   Print version information\n\
-           help      Show this help message\n\n\
+           estimate     Run main DC-OPF / EIA / annual dispatch / econometric estimator on CSV data\n\
+           parity       Run exact IEEE 14/30 + optional CSV parity verification suite\n\
+           bench        Run cold + warm end-to-end timing benchmark and report median ms\n\
+           scale-bench  Run multi-threaded scaling benchmark (default 1,2,4,8 threads) and record speedups\n\
+           demo         Run self-contained synthetic IEEE 14/30/300 + 8,760h demonstration\n\
+           ptdf         Compute exact sparse PTDF (and optional N-1 LODF) matrices\n\
+           solve        Solve single-period DC-OPF or N-1 Security-Constrained DC-OPF\n\
+           annual       Run parallel multi-hour (default 8,760h) annual grid dispatch\n\
+           version      Print version information\n\
+           help         Show this help message\n\n\
          OPTIONS:\n\
            --input <PATH>                                Input CSV dataset path\n\
            --eia923 <PATH>                               Optional paired EIA Form 923 CSV\n\
@@ -110,9 +122,10 @@ fn print_usage() {
            --matrices                                    Include full PTDF/LODF matrices in JSON (ptdf)\n\
            --method <auto|simplex|ipm>                   LP solver method (default: auto)\n\
            --formulation <ptdf|angle>                    DC-OPF formulation (default: ptdf)\n\
-           --hours <N>                                   Horizon hours (annual/estimate/bench)\n\
+           --hours <N>                                   Horizon hours (annual/estimate/bench/scale-bench)\n\
            --runs <R>                                    Warm benchmark runs (default: 3)\n\
            --threads <P>                                 Worker thread count (default: auto)\n\
+           --thread-list <T1,T2,...>                     Thread counts for scale-bench (default: 1,2,4,8)\n\
            --seed <U64>                                  Deterministic PRNG seed (default: 2026)\n\
            --json                                        Emit compact JSON output",
         env!("CARGO_PKG_VERSION")
@@ -148,7 +161,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     match sub {
         "help" | "-h" | "--help" => return Ok(Command::Help),
         "version" | "-V" | "--version" => return Ok(Command::Version),
-        "estimate" | "parity" | "bench" | "demo" | "ptdf" | "solve" | "annual" => {}
+        "estimate" | "parity" | "bench" | "scale-bench" | "demo" | "ptdf" | "solve" | "annual" => {}
         other => return Err(format!("unknown command '{other}' (run `dcopf help`)")),
     }
 
@@ -164,6 +177,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut hours: Option<usize> = None;
     let mut runs: usize = 3;
     let mut threads: Option<usize> = None;
+    let mut thread_list: Vec<usize> = vec![1, 2, 4, 8];
     let mut seed: u64 = 2026;
     let mut json = false;
 
@@ -250,6 +264,32 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 threads = Some(parsed);
                 i += 2;
             }
+            "--thread-list" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("--thread-list requires a comma-separated list"))?;
+                let mut parsed = Vec::new();
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let t = trimmed.parse::<usize>().map_err(|_| {
+                        format!("invalid thread count '{trimmed}' in --thread-list")
+                    })?;
+                    if t == 0 {
+                        return Err(String::from("--thread-list entries must be >= 1"));
+                    }
+                    parsed.push(t);
+                }
+                if parsed.is_empty() {
+                    return Err(String::from(
+                        "--thread-list must contain at least one thread count",
+                    ));
+                }
+                thread_list = parsed;
+                i += 2;
+            }
             "--seed" => {
                 let val = args
                     .get(i + 1)
@@ -304,6 +344,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             hours,
             runs,
             threads,
+            n1,
+            seed,
+        },
+        "scale-bench" => Command::ScaleBench {
+            input,
+            eia923,
+            output,
+            grid,
+            hours,
+            runs,
+            thread_list,
             n1,
             seed,
         },
@@ -549,17 +600,432 @@ fn parse_cell_f64(row: &[String], idx: usize) -> Option<f64> {
     if raw.is_empty() {
         return None;
     }
-    let cleaned = if raw.contains(',') {
-        raw.replace(',', "")
+    let v = if raw.contains(',') {
+        raw.replace(',', "").parse::<f64>().ok()?
     } else {
-        raw.to_string()
+        raw.parse::<f64>().ok()?
     };
-    let v = cleaned.parse::<f64>().ok()?;
     if v.is_finite() {
         Some(v)
     } else {
         None
     }
+}
+
+/// Exact powers of 10 representable without rounding error in IEEE-754 `f64` (Clinger, 1990).
+const POW10_EXACT: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Fast, exact (correctly rounded to 0.5 ulp) ASCII decimal parser for unquoted CSV floats.
+/// Falls back to `std::str::parse::<f64>` whenever input has exponents or >15 significant digits.
+#[inline]
+fn parse_ascii_f64_exact(raw: &[u8]) -> Option<f64> {
+    let mut s = 0usize;
+    let mut e = raw.len();
+    while s < e && raw[s].is_ascii_whitespace() {
+        s += 1;
+    }
+    while e > s && raw[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    if s >= e {
+        return None;
+    }
+    let tok = &raw[s..e];
+    let mut neg = false;
+    let mut idx = 0usize;
+    if tok[0] == b'-' {
+        neg = true;
+        idx = 1;
+    } else if tok[0] == b'+' {
+        idx = 1;
+    }
+    if idx >= tok.len() {
+        return None;
+    }
+
+    let mut mant: u64 = 0;
+    let mut digits = 0usize;
+    let mut frac_digits = 0usize;
+    let mut seen_dot = false;
+    let mut fallback = false;
+    while idx < tok.len() {
+        let b = tok[idx];
+        if b.is_ascii_digit() {
+            if digits >= 15 {
+                fallback = true;
+                break;
+            }
+            mant = mant * 10 + u64::from(b - b'0');
+            if mant > 0 {
+                digits += 1;
+            }
+            if seen_dot {
+                frac_digits += 1;
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            fallback = true;
+            break;
+        }
+        idx += 1;
+    }
+
+    if !fallback && frac_digits <= 22 {
+        let mag = if frac_digits == 0 {
+            mant as f64
+        } else {
+            (mant as f64) / POW10_EXACT[frac_digits]
+        };
+        let val = if neg { -mag } else { mag };
+        return val.is_finite().then_some(val);
+    }
+
+    std::str::from_utf8(tok)
+        .ok()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+/// Zero-allocation parallel byte-slice fast path for unquoted numeric hourly load profile CSVs
+/// (`scale.csv`, `parity.csv`), eliminating full-file UTF-8 pre-scans and line-pointer arrays.
+fn try_load_hourly_csv_fast(
+    path: &Path,
+    grid_override: Option<StandardGrid>,
+    threads: usize,
+) -> Result<Option<LoadedDataset>, String> {
+    let raw = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let Some(nl_pos) = bytes.iter().position(|&b| b == b'\n') else {
+        return Ok(None);
+    };
+    let header_bytes = &bytes[..nl_pos];
+    if header_bytes.contains(&b'"') {
+        return Ok(None);
+    }
+    let Ok(header_line) = std::str::from_utf8(header_bytes) else {
+        return Ok(None);
+    };
+    if header_line.trim().is_empty() || header_line.contains("Plant Code") {
+        return Ok(None);
+    }
+    let headers: Vec<String> = header_line
+        .trim_end_matches('\r')
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+
+    // Bail out to full parser if this looks like an EIA generator fleet CSV.
+    let has_eia_cols = find_header_ci(
+        &headers,
+        &[
+            "marginal_cost_per_mwh",
+            "marginal_cost",
+            "mc_per_mwh",
+            "mc",
+            "srmc",
+            "cost_per_mwh",
+            "c1",
+            "heat_rate_mmbtu_per_mwh",
+            "heat_rate",
+            "empirical_heat_rate",
+        ],
+    )
+    .is_some()
+        && find_header_ci(
+            &headers,
+            &[
+                "capacity_mw",
+                "summer_mw",
+                "nameplate_mw",
+                "p_max_mw",
+                "pmax_mw",
+                "pmax",
+            ],
+        )
+        .is_some();
+    if has_eia_cols {
+        return Ok(None);
+    }
+
+    let hour_col = find_header_ci(&headers, &["hour", "period", "t", "timestamp"]);
+    let load_scale_col = find_header_ci(
+        &headers,
+        &["load_scale", "demand_scale", "load_mult", "multiplier"],
+    );
+    let total_load_col = find_header_ci(
+        &headers,
+        &["total_load_mw", "system_load_mw", "load_mw", "demand_mw"],
+    );
+    let bus_cols: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, h)| {
+            let lo = h.to_ascii_lowercase();
+            if lo.starts_with("bus_") || lo.starts_with("pd_") {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if bus_cols.is_empty()
+        && !(hour_col.is_some() && (load_scale_col.is_some() || total_load_col.is_some()))
+    {
+        return Ok(None);
+    }
+
+    let body = &bytes[nl_pos + 1..];
+    if body.is_empty() {
+        return Err(format!(
+            "CSV file {} contains zero data rows",
+            path.display()
+        ));
+    }
+
+    let inferred_grid = grid_override.unwrap_or(match bus_cols.len() {
+        30 => StandardGrid::Ieee30,
+        118 => StandardGrid::Ieee118,
+        300 => StandardGrid::Synthetic300,
+        _ => StandardGrid::Ieee14,
+    });
+    let grid = load_standard_grid(inferred_grid).map_err(|e| e.to_string())?;
+    let n = grid.buses.len();
+    let active_gens: Vec<_> = grid.generators.iter().filter(|g| g.in_service).collect();
+    let g_count = active_gens.len();
+    let base_pd: Vec<f64> = grid.buses.iter().map(|b| b.pd_mw).collect();
+    let base_tot: f64 = base_pd.iter().sum();
+
+    let solar_col = find_header_ci(&headers, &["solar_cf", "pv_cf", "solar_avail"]);
+    let wind_col = find_header_ci(&headers, &["wind_cf", "wind_avail"]);
+    let gen_kind: Vec<u8> = active_gens
+        .iter()
+        .map(|gen| {
+            let ft = gen.fuel_type.to_ascii_uppercase();
+            if ft.contains("SUN") || ft.contains("SOLAR") || ft.contains("PV") {
+                1u8
+            } else if ft.contains("WND") || ft.contains("WIND") {
+                2u8
+            } else {
+                0u8
+            }
+        })
+        .collect();
+
+    let use_bus_cols = bus_cols.len() == n;
+    let contiguous_bus_start = if use_bus_cols
+        && bus_cols
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| c == bus_cols[0] + i)
+    {
+        Some(bus_cols[0])
+    } else {
+        None
+    };
+    let ncols = headers.len();
+    let mut bus_col_map: Vec<Option<usize>> = vec![None; ncols];
+    if use_bus_cols {
+        for (bus_i, &col_i) in bus_cols.iter().enumerate() {
+            if col_i < ncols {
+                bus_col_map[col_i] = Some(bus_i);
+            }
+        }
+    }
+
+    type ParsedProfileChunk = (Vec<Vec<f64>>, Vec<Vec<f64>>);
+    let parse_byte_chunk = |chunk: &[u8]| -> Option<ParsedProfileChunk> {
+        if chunk.contains(&b'"') {
+            return None;
+        }
+        let est = chunk.len() / 160 + 4;
+        let mut dems = Vec::with_capacity(est);
+        let mut avs = Vec::with_capacity(est);
+        let mut pos = 0usize;
+        let len = chunk.len();
+        while pos < len {
+            let line_end = chunk[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(len, |off| pos + off);
+            let mut line = &chunk[pos..line_end];
+            pos = (line_end + 1).min(len);
+            if line.last() == Some(&b'\r') {
+                line = &line[..line.len() - 1];
+            }
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+
+            let mut s_cf = 1.0f64;
+            let mut w_cf = 1.0f64;
+            let mut load_scale = 1.0f64;
+            let mut total_load = base_tot;
+            let mut pd_hour = if use_bus_cols {
+                vec![0.0; n]
+            } else {
+                Vec::new()
+            };
+
+            let mut col_idx = 0usize;
+            let mut f_start = 0usize;
+            let l_len = line.len();
+            loop {
+                let rel_comma = line[f_start..].iter().position(|&b| b == b',');
+                let f_end = rel_comma.map_or(l_len, |off| f_start + off);
+                let field = &line[f_start..f_end];
+
+                if let Some(bs) = contiguous_bus_start {
+                    if col_idx >= bs && col_idx < bs + n {
+                        pd_hour[col_idx - bs] = parse_ascii_f64_exact(field).unwrap_or(0.0);
+                    } else if solar_col == Some(col_idx) {
+                        s_cf = parse_ascii_f64_exact(field).unwrap_or(1.0).clamp(0.0, 1.0);
+                    } else if wind_col == Some(col_idx) {
+                        w_cf = parse_ascii_f64_exact(field).unwrap_or(1.0).clamp(0.0, 1.0);
+                    }
+                } else {
+                    let is_bus = use_bus_cols && col_idx < ncols && bus_col_map[col_idx].is_some();
+                    let is_solar = solar_col == Some(col_idx);
+                    let is_wind = wind_col == Some(col_idx);
+                    let is_ls = !use_bus_cols && load_scale_col == Some(col_idx);
+                    let is_tl = !use_bus_cols
+                        && load_scale_col.is_none()
+                        && total_load_col == Some(col_idx);
+                    if is_bus || is_solar || is_wind || is_ls || is_tl {
+                        let val = parse_ascii_f64_exact(field);
+                        if is_bus {
+                            if let Some(bus_i) = bus_col_map[col_idx] {
+                                pd_hour[bus_i] = val.unwrap_or(0.0);
+                            }
+                        }
+                        if is_solar {
+                            s_cf = val.unwrap_or(1.0).clamp(0.0, 1.0);
+                        }
+                        if is_wind {
+                            w_cf = val.unwrap_or(1.0).clamp(0.0, 1.0);
+                        }
+                        if is_ls {
+                            load_scale = val.unwrap_or(1.0);
+                        }
+                        if is_tl {
+                            total_load = val.unwrap_or(base_tot);
+                        }
+                    }
+                }
+
+                if rel_comma.is_none() {
+                    break;
+                }
+                f_start = f_end + 1;
+                col_idx += 1;
+            }
+
+            if !use_bus_cols {
+                if load_scale_col.is_some() {
+                    pd_hour = base_pd.iter().map(|&p| p * load_scale).collect();
+                } else if total_load_col.is_some() {
+                    let mult = if base_tot > 0.0 {
+                        total_load / base_tot
+                    } else {
+                        1.0
+                    };
+                    pd_hour = base_pd.iter().map(|&p| p * mult).collect();
+                } else {
+                    pd_hour = base_pd.clone();
+                }
+            }
+
+            let mut avail = Vec::with_capacity(g_count);
+            for &kind in &gen_kind {
+                let cf = match kind {
+                    1 => s_cf,
+                    2 => w_cf,
+                    _ => 1.0,
+                };
+                avail.push(cf);
+            }
+            dems.push(pd_hour);
+            avs.push(avail);
+        }
+        Some((dems, avs))
+    };
+
+    // Partition raw body along newline boundaries so worker threads parse in parallel immediately.
+    let workers = if body.len() >= 64 * 1024 && threads > 1 {
+        threads.min(body.len() / (32 * 1024)).max(1)
+    } else {
+        1
+    };
+
+    let (nodal_demand_mw, gen_availability) = if workers <= 1 {
+        let Some(res) = parse_byte_chunk(body) else {
+            return Ok(None);
+        };
+        res
+    } else {
+        let mut splits = Vec::with_capacity(workers + 1);
+        splits.push(0usize);
+        let approx = body.len() / workers;
+        for w in 1..workers {
+            let mut idx = w * approx;
+            if idx <= *splits.last().unwrap_or(&0) {
+                continue;
+            }
+            while idx < body.len() && body[idx] != b'\n' {
+                idx += 1;
+            }
+            if idx < body.len() {
+                splits.push(idx + 1);
+            }
+        }
+        splits.push(body.len());
+
+        let mut parts: Vec<Option<ParsedProfileChunk>> = Vec::with_capacity(splits.len() - 1);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(splits.len() - 1);
+            for win in splits.windows(2) {
+                let slice = &body[win[0]..win[1]];
+                handles.push(scope.spawn(move || parse_byte_chunk(slice)));
+            }
+            for h in handles {
+                parts.push(h.join().ok().flatten());
+            }
+        });
+        let total_est = body.len() / 160 + 8;
+        let mut all_d = Vec::with_capacity(total_est);
+        let mut all_a = Vec::with_capacity(total_est);
+        for part in parts {
+            let Some((d, a)) = part else {
+                return Ok(None);
+            };
+            all_d.extend(d);
+            all_a.extend(a);
+        }
+        (all_d, all_a)
+    };
+
+    if nodal_demand_mw.is_empty() {
+        return Err(format!(
+            "CSV file {} contains zero data rows",
+            path.display()
+        ));
+    }
+
+    let profile = HourlyProfile {
+        num_hours: nodal_demand_mw.len(),
+        nodal_demand_mw,
+        gen_availability,
+    };
+    Ok(Some(LoadedDataset::HourlyLoadProfile {
+        source: path.display().to_string(),
+        grid,
+        profile,
+    }))
 }
 
 fn default_empirical_heat_rate(fuel: &str) -> f64 {
@@ -606,7 +1072,13 @@ fn load_input_dataset(
     path: &Path,
     eia923_override: Option<&Path>,
     grid_override: Option<StandardGrid>,
+    threads: usize,
 ) -> Result<LoadedDataset, String> {
+    if eia923_override.is_none() {
+        if let Some(fast_ds) = try_load_hourly_csv_fast(path, grid_override, threads)? {
+            return Ok(fast_ds);
+        }
+    }
     let (line1, line2) = peek_first_two_lines(path)?;
     let source = path.display().to_string();
 
@@ -1014,7 +1486,7 @@ fn run_estimate_core(
     };
 
     if let Some(in_path) = input {
-        let ds = load_input_dataset(in_path, eia923, grid_opt)?;
+        let ds = load_input_dataset(in_path, eia923, grid_opt, threads_req)?;
         match ds {
             LoadedDataset::EiaCalibratedFleet {
                 source,
@@ -1536,7 +2008,10 @@ fn run_parity(
     let mut fields = vec![(String::from("ieee14"), p14), (String::from("ieee30"), p30)];
 
     if let Some(in_path) = input {
-        let ds = load_input_dataset(in_path, eia923, grid_opt)?;
+        let avail = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let ds = load_input_dataset(in_path, eia923, grid_opt, avail)?;
         match ds {
             LoadedDataset::EiaCalibratedFleet {
                 source,
@@ -1716,16 +2191,37 @@ fn run_bench(
         warm_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
-    let mut sorted = warm_ms.clone();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-    let median_ms = if sorted.len() % 2 == 1 {
-        sorted[mid]
+    let (median_ms, min_ms, max_ms) = median_of_slice(&warm_ms);
+
+    // Companion 1-vs-N thread scaling check (reusing the same input and run count).
+    let (threads_1_ms, threads_n, threads_n_ms) = if threads_used > 1 {
+        let _ = run_estimate_core(input, eia923, grid_opt, hours_opt, Some(1), n1, seed)?;
+        let mut w1 = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t = Instant::now();
+            let _ = run_estimate_core(input, eia923, grid_opt, hours_opt, Some(1), n1, seed)?;
+            w1.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (med_1, _, _) = median_of_slice(&w1);
+        (med_1, threads_used, median_ms)
+    } else if avail > 1 {
+        let _ = run_estimate_core(input, eia923, grid_opt, hours_opt, Some(avail), n1, seed)?;
+        let mut wn = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t = Instant::now();
+            let _ = run_estimate_core(input, eia923, grid_opt, hours_opt, Some(avail), n1, seed)?;
+            wn.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (med_n, _, _) = median_of_slice(&wn);
+        (median_ms, avail, med_n)
     } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
+        (median_ms, 1, median_ms)
     };
-    let min_ms = sorted[0];
-    let max_ms = sorted[sorted.len() - 1];
+    let speedup_vs_1t = if threads_n_ms > 0.0 {
+        threads_1_ms / threads_n_ms
+    } else {
+        1.0
+    };
 
     let report = JsonValue::Object(vec![
         (
@@ -1743,11 +2239,345 @@ fn run_bench(
         (String::from("cold_ms"), JsonValue::Number(cold_ms)),
         (String::from("warm_runs_ms"), json_num_array(&warm_ms)),
         (String::from("median_ms"), JsonValue::Number(median_ms)),
+        (
+            String::from("scale_ms_median"),
+            JsonValue::Number(median_ms),
+        ),
         (String::from("min_ms"), JsonValue::Number(min_ms)),
         (String::from("max_ms"), JsonValue::Number(max_ms)),
+        (
+            String::from("threads_scaling"),
+            JsonValue::Object(vec![
+                (String::from("threads_1"), JsonValue::Number(1.0)),
+                (
+                    String::from("threads_1_ms"),
+                    JsonValue::Number(threads_1_ms),
+                ),
+                (
+                    String::from("threads_n"),
+                    JsonValue::Number(threads_n as f64),
+                ),
+                (
+                    String::from("threads_n_ms"),
+                    JsonValue::Number(threads_n_ms),
+                ),
+                (
+                    String::from("speedup_vs_1t"),
+                    JsonValue::Number(speedup_vs_1t),
+                ),
+            ]),
+        ),
         (String::from("estimates"), last_est),
     ]);
     write_json_output(&report, output)
+}
+
+fn median_of_slice(vals: &[f64]) -> (f64, f64, f64) {
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    let median = if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    };
+    (median, sorted[0], sorted[sorted.len() - 1])
+}
+
+fn extract_json_number(val: &JsonValue, key: &str) -> Option<f64> {
+    if let JsonValue::Object(fields) = val {
+        for (k, v) in fields {
+            if k == key {
+                if let JsonValue::Number(n) = v {
+                    return Some(*n);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scale_bench(
+    input: Option<&Path>,
+    eia923: Option<&Path>,
+    output: Option<&Path>,
+    grid_opt: Option<StandardGrid>,
+    hours_opt: Option<usize>,
+    runs: usize,
+    thread_list: &[usize],
+    n1: bool,
+    seed: u64,
+) -> Result<(), String> {
+    let avail = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+
+    // Preload grid + profile once for compute-only parallel scaling measurement alongside end-to-end.
+    let preloaded_compute: Option<(PowerGrid, HourlyProfile)> = if let Some(in_path) = input {
+        match load_input_dataset(in_path, eia923, grid_opt, avail)? {
+            LoadedDataset::HourlyLoadProfile { grid, profile, .. } => Some((grid, profile)),
+            _ => None,
+        }
+    } else {
+        let std_grid = grid_opt.unwrap_or(StandardGrid::Ieee30);
+        let grid = load_standard_grid(std_grid).map_err(|e| e.to_string())?;
+        let sim_hours = hours_opt.unwrap_or(8_760);
+        let profile = HourlyProfile::generate_synthetic_year(&grid, sim_hours, seed)
+            .map_err(|e| e.to_string())?;
+        Some((grid, profile))
+    };
+
+    let sc_cfg = ScDcOpfConfig {
+        contingencies: if n1 {
+            ContingencySpec::AllNonIslanding
+        } else {
+            ContingencySpec::None
+        },
+        ..ScDcOpfConfig::default()
+    };
+
+    type E2eRow = (
+        usize,
+        f64,
+        Vec<f64>,
+        f64,
+        f64,
+        f64,
+        Option<f64>,
+        Option<f64>,
+    );
+    type ComputeRow = (usize, f64, Vec<f64>, f64, f64, f64, f64, f64);
+
+    let mut e2e_entries: Vec<E2eRow> = Vec::with_capacity(thread_list.len());
+    let mut compute_entries: Vec<ComputeRow> = Vec::with_capacity(thread_list.len());
+
+    for &t in thread_list {
+        // 1. End-to-end benchmark (CSV load + PTDF/LODF + dispatch + settlement + OLS).
+        let cold_t0 = Instant::now();
+        let cold_est = run_estimate_core(input, eia923, grid_opt, hours_opt, Some(t), n1, seed)?;
+        let cold_ms = cold_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut warm_ms = Vec::with_capacity(runs);
+        let mut last_est = cold_est;
+        for _ in 0..runs {
+            let wt = Instant::now();
+            last_est = run_estimate_core(input, eia923, grid_opt, hours_opt, Some(t), n1, seed)?;
+            warm_ms.push(wt.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (med_ms, min_ms, max_ms) = median_of_slice(&warm_ms);
+        let cost_val = extract_json_number(&last_est, "total_production_cost");
+        let lmp_val = extract_json_number(&last_est, "load_weighted_lmp_mean");
+        e2e_entries.push((
+            t, cold_ms, warm_ms, med_ms, min_ms, max_ms, cost_val, lmp_val,
+        ));
+
+        // 2. Compute-only dispatch benchmark on preloaded grid + hourly profile.
+        if let Some((ref grid, ref profile)) = preloaded_compute {
+            let ann_cfg = AnnualDispatchConfig {
+                num_threads: Some(t),
+                sc_dcopf: sc_cfg.clone(),
+                ..AnnualDispatchConfig::default()
+            };
+            let c_cold0 = Instant::now();
+            let c_cold = run_annual_dispatch(grid, profile, &ann_cfg).map_err(|e| e.to_string())?;
+            let c_cold_ms = c_cold0.elapsed().as_secs_f64() * 1000.0;
+            let mut c_warm = Vec::with_capacity(runs);
+            let mut last_ann = c_cold;
+            for _ in 0..runs {
+                let wt = Instant::now();
+                last_ann =
+                    run_annual_dispatch(grid, profile, &ann_cfg).map_err(|e| e.to_string())?;
+                c_warm.push(wt.elapsed().as_secs_f64() * 1000.0);
+            }
+            let (c_med, c_min, c_max) = median_of_slice(&c_warm);
+            compute_entries.push((
+                t,
+                c_cold_ms,
+                c_warm,
+                c_med,
+                c_min,
+                c_max,
+                last_ann.total_production_cost,
+                last_ann.system_lmp_moments.load_weighted_mean,
+            ));
+        }
+    }
+
+    let base_e2e_ms = e2e_entries
+        .iter()
+        .find(|e| e.0 == 1)
+        .unwrap_or(&e2e_entries[0])
+        .3;
+    let base_cost = e2e_entries[0].6;
+    let base_lmp = e2e_entries[0].7;
+
+    let mut max_cost_diff = 0.0f64;
+    let mut max_lmp_diff = 0.0f64;
+    let mut best_e2e_ms = f64::INFINITY;
+    let mut best_e2e_threads = e2e_entries[0].0;
+
+    let mut e2e_json_rows = Vec::with_capacity(e2e_entries.len());
+    for (t, cold_ms, warm_ms, med_ms, min_ms, max_ms, cost_opt, lmp_opt) in &e2e_entries {
+        if *med_ms < best_e2e_ms {
+            best_e2e_ms = *med_ms;
+            best_e2e_threads = *t;
+        }
+        if let (Some(c0), Some(ct)) = (base_cost, *cost_opt) {
+            max_cost_diff = max_cost_diff.max((c0 - ct).abs());
+        }
+        if let (Some(l0), Some(lt)) = (base_lmp, *lmp_opt) {
+            max_lmp_diff = max_lmp_diff.max((l0 - lt).abs());
+        }
+        let speedup = if *med_ms > 0.0 {
+            base_e2e_ms / *med_ms
+        } else {
+            1.0
+        };
+        let eff_pct = 100.0 * speedup / (*t as f64);
+        e2e_json_rows.push(JsonValue::Object(vec![
+            (String::from("threads"), JsonValue::Number(*t as f64)),
+            (String::from("cold_ms"), JsonValue::Number(*cold_ms)),
+            (String::from("warm_runs_ms"), json_num_array(warm_ms)),
+            (String::from("median_ms"), JsonValue::Number(*med_ms)),
+            (String::from("min_ms"), JsonValue::Number(*min_ms)),
+            (String::from("max_ms"), JsonValue::Number(*max_ms)),
+            (String::from("speedup_vs_1t"), JsonValue::Number(speedup)),
+            (
+                String::from("parallel_efficiency_pct"),
+                JsonValue::Number(eff_pct),
+            ),
+        ]));
+    }
+
+    let mut report_fields = vec![
+        (
+            String::from("mode"),
+            JsonValue::String(String::from("multi_threaded_scaling_benchmark")),
+        ),
+        (
+            String::from("input"),
+            match input {
+                Some(p) => JsonValue::String(p.display().to_string()),
+                None => JsonValue::Null,
+            },
+        ),
+        (
+            String::from("available_cpus"),
+            JsonValue::Number(avail as f64),
+        ),
+        (String::from("runs"), JsonValue::Number(runs as f64)),
+        (
+            String::from("thread_list"),
+            JsonValue::Array(
+                thread_list
+                    .iter()
+                    .map(|&t| JsonValue::Number(t as f64))
+                    .collect(),
+            ),
+        ),
+        (
+            String::from("single_thread_median_ms"),
+            JsonValue::Number(base_e2e_ms),
+        ),
+        (
+            String::from("best_multi_thread_median_ms"),
+            JsonValue::Number(best_e2e_ms),
+        ),
+        (
+            String::from("best_threads"),
+            JsonValue::Number(best_e2e_threads as f64),
+        ),
+        (
+            String::from("max_speedup_vs_1t"),
+            JsonValue::Number(if best_e2e_ms > 0.0 {
+                base_e2e_ms / best_e2e_ms
+            } else {
+                1.0
+            }),
+        ),
+        (
+            String::from("thread_determinism_cost_max_abs_diff"),
+            JsonValue::Number(max_cost_diff),
+        ),
+        (
+            String::from("thread_determinism_lmp_max_abs_diff"),
+            JsonValue::Number(max_lmp_diff),
+        ),
+        (
+            String::from("end_to_end_scaling"),
+            JsonValue::Array(e2e_json_rows),
+        ),
+    ];
+
+    if !compute_entries.is_empty() {
+        let base_c_ms = compute_entries
+            .iter()
+            .find(|e| e.0 == 1)
+            .unwrap_or(&compute_entries[0])
+            .3;
+        let c_base_cost = compute_entries[0].6;
+        let mut best_c_ms = f64::INFINITY;
+        let mut best_c_threads = compute_entries[0].0;
+        let mut c_cost_diff = 0.0f64;
+        let mut c_rows = Vec::with_capacity(compute_entries.len());
+        for (t, cold_ms, warm_ms, med_ms, min_ms, max_ms, cost_val, _lmp_val) in &compute_entries {
+            if *med_ms < best_c_ms {
+                best_c_ms = *med_ms;
+                best_c_threads = *t;
+            }
+            c_cost_diff = c_cost_diff.max((c_base_cost - *cost_val).abs());
+            let speedup = if *med_ms > 0.0 {
+                base_c_ms / *med_ms
+            } else {
+                1.0
+            };
+            let eff_pct = 100.0 * speedup / (*t as f64);
+            c_rows.push(JsonValue::Object(vec![
+                (String::from("threads"), JsonValue::Number(*t as f64)),
+                (String::from("cold_ms"), JsonValue::Number(*cold_ms)),
+                (String::from("warm_runs_ms"), json_num_array(warm_ms)),
+                (String::from("median_ms"), JsonValue::Number(*med_ms)),
+                (String::from("min_ms"), JsonValue::Number(*min_ms)),
+                (String::from("max_ms"), JsonValue::Number(*max_ms)),
+                (String::from("speedup_vs_1t"), JsonValue::Number(speedup)),
+                (
+                    String::from("parallel_efficiency_pct"),
+                    JsonValue::Number(eff_pct),
+                ),
+            ]));
+        }
+        report_fields.push((
+            String::from("compute_single_thread_median_ms"),
+            JsonValue::Number(base_c_ms),
+        ));
+        report_fields.push((
+            String::from("compute_best_multi_thread_median_ms"),
+            JsonValue::Number(best_c_ms),
+        ));
+        report_fields.push((
+            String::from("compute_best_threads"),
+            JsonValue::Number(best_c_threads as f64),
+        ));
+        report_fields.push((
+            String::from("compute_max_speedup_vs_1t"),
+            JsonValue::Number(if best_c_ms > 0.0 {
+                base_c_ms / best_c_ms
+            } else {
+                1.0
+            }),
+        ));
+        report_fields.push((
+            String::from("compute_determinism_cost_max_abs_diff"),
+            JsonValue::Number(c_cost_diff),
+        ));
+        report_fields.push((
+            String::from("compute_only_scaling"),
+            JsonValue::Array(c_rows),
+        ));
+    }
+
+    write_json_output(&JsonValue::Object(report_fields), output)
 }
 
 fn run_demo(threads_opt: Option<usize>) -> Result<(), String> {
@@ -1908,6 +2738,27 @@ fn execute(cmd: Command) -> Result<(), String> {
             hours,
             runs,
             threads,
+            n1,
+            seed,
+        ),
+        Command::ScaleBench {
+            input,
+            eia923,
+            output,
+            grid,
+            hours,
+            runs,
+            thread_list,
+            n1,
+            seed,
+        } => run_scale_bench(
+            input.as_deref(),
+            eia923.as_deref(),
+            output.as_deref(),
+            grid,
+            hours,
+            runs,
+            &thread_list,
             n1,
             seed,
         ),

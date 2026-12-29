@@ -13,8 +13,8 @@ use crate::lmp::{
     LossModel, ReferenceHub,
 };
 use crate::lp::{
-    solve_lp, LinearConstraint, LpConfig, LpMethod, LpProblem, LpResiduals, LpStatus, Sense,
-    VarBound,
+    solve_lp_compact_into, solve_lp_with_scratch, LinearConstraint, LpConfig, LpMethod, LpProblem,
+    LpResiduals, LpStatus, Sense, SimplexScratch, VarBound,
 };
 use crate::network::{CostCurve, Generator, PowerGrid};
 use crate::ptdf::{
@@ -312,6 +312,7 @@ pub(crate) struct ScDcOpfContext {
     pub emergency_limits: Vec<Option<f64>>,
     pub emerg_flat: Vec<f64>,
     pub contingencies: Vec<usize>,
+    has_p_shift: bool,
     // Flat CSR spanning-tree adjacency for O(N + L) BFS angle recovery (zero Vec<Vec<...>>).
     adj_ptr: Vec<usize>,
     adj_to: Vec<usize>,
@@ -403,6 +404,8 @@ impl ScDcOpfContext {
             cur[v] += 1;
         }
 
+        let has_p_shift = ptdf.p_shift_mw.iter().any(|&v| v != 0.0);
+
         Ok(Self {
             bus_map,
             active_gen_indices,
@@ -411,6 +414,7 @@ impl ScDcOpfContext {
             emergency_limits,
             emerg_flat,
             contingencies,
+            has_p_shift,
             adj_ptr,
             adj_to,
             adj_branch,
@@ -462,6 +466,25 @@ pub(crate) struct ScDcOpfWorkspace {
     base_viols: Vec<(f64, CutKey)>,
     visited: Vec<bool>,
     bfs_queue: VecDeque<usize>,
+    simplex_scratch: SimplexScratch,
+    merit_order: Vec<usize>,
+    cached_merit_obj: Vec<f64>,
+    merit_x: Vec<f64>,
+    active_cuts: Vec<CutKey>,
+    cut_set: HashSet<CutKey>,
+    flows_buf: Vec<f64>,
+    load_shed_buf: Vec<f64>,
+    cong_slack_buf: Vec<f64>,
+    binding_buf: Vec<BindingConstraint>,
+    annual_obj: Vec<f64>,
+    annual_bounds: Vec<VarBound>,
+    annual_gen_base: Vec<f64>,
+    annual_gen_var_range: Vec<(usize, usize)>,
+    annual_shed_cols: Vec<Option<usize>>,
+    lp_ws: LpProblem,
+    lp_terms_pool: Vec<Vec<(usize, f64)>>,
+    lp_sol_x: Vec<f64>,
+    lp_sol_duals: Vec<f64>,
 }
 
 impl ScDcOpfWorkspace {
@@ -475,8 +498,142 @@ impl ScDcOpfWorkspace {
             base_viols: Vec::with_capacity(32.min(num_branches)),
             visited: vec![false; num_buses],
             bfs_queue: VecDeque::with_capacity(num_buses),
+            simplex_scratch: SimplexScratch::new(16.min(num_branches + 1), num_buses * 2),
+            merit_order: Vec::with_capacity(num_buses * 2),
+            cached_merit_obj: Vec::with_capacity(num_buses * 2),
+            merit_x: Vec::with_capacity(num_buses * 2),
+            active_cuts: Vec::with_capacity(16),
+            cut_set: HashSet::with_capacity(32),
+            flows_buf: vec![0.0; num_branches],
+            load_shed_buf: vec![0.0; num_buses],
+            cong_slack_buf: vec![0.0; num_buses],
+            binding_buf: Vec::with_capacity(16),
+            annual_obj: Vec::with_capacity(num_buses * 2),
+            annual_bounds: Vec::with_capacity(num_buses * 2),
+            annual_gen_base: Vec::with_capacity(num_buses),
+            annual_gen_var_range: Vec::with_capacity(num_buses),
+            annual_shed_cols: Vec::with_capacity(num_buses),
+            lp_ws: LpProblem {
+                objective: Vec::with_capacity(num_buses * 2),
+                objective_offset: 0.0,
+                bounds: Vec::with_capacity(num_buses * 2),
+                constraints: Vec::with_capacity(16),
+            },
+            lp_terms_pool: Vec::with_capacity(16),
+            lp_sol_x: Vec::with_capacity(num_buses * 2),
+            lp_sol_duals: Vec::with_capacity(16),
         }
     }
+}
+
+/// Exact analytical Round-0 merit-order solver for the unconstrained single-balance
+/// continuous knapsack LP:
+/// `min c^T x  s.t.  sum_j x_j = rhs,  l_j <= x_j <= u_j`.
+///
+/// Returns `Some((lambda_sys, c_dot_x))` if and only if the optimal solution is strictly
+/// feasible, has a strictly interior marginal block (`l_m < x_m < u_m`), and has no
+/// cost-tied non-degenerate block at `lambda_sys` (guaranteeing mathematical uniqueness
+/// and exact IEEE-754 parity with Revised Simplex).
+fn try_analytic_merit_order(
+    objective: &[f64],
+    bounds: &[VarBound],
+    rhs: f64,
+    merit_order: &mut Vec<usize>,
+    cached_merit_obj: &mut Vec<f64>,
+    merit_x: &mut Vec<f64>,
+) -> Option<(f64, f64)> {
+    let nv = objective.len();
+    if nv == 0 {
+        return None;
+    }
+    let mut sum_lo = NeumaierSum::new();
+    let mut sum_hi = NeumaierSum::new();
+    for b in bounds {
+        if !b.lower.is_finite() || !b.upper.is_finite() || b.lower > b.upper {
+            return None;
+        }
+        sum_lo.add(b.lower);
+        sum_hi.add(b.upper);
+    }
+    let lo_tot = sum_lo.total();
+    let hi_tot = sum_hi.total();
+    let mut rem = rhs - lo_tot;
+    if rem <= 1e-9 || rhs >= hi_tot - 1e-9 {
+        return None;
+    }
+
+    let obj_unchanged = merit_order.len() == nv
+        && cached_merit_obj.len() == nv
+        && cached_merit_obj
+            .iter()
+            .zip(objective.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    if !obj_unchanged {
+        merit_order.clear();
+        merit_order.extend(0..nv);
+        merit_order
+            .sort_unstable_by(|&a, &b| objective[a].total_cmp(&objective[b]).then(a.cmp(&b)));
+        cached_merit_obj.clear();
+        cached_merit_obj.extend_from_slice(objective);
+    }
+
+    merit_x.resize(nv, 0.0);
+    let mut marginal_idx: Option<usize> = None;
+    let mut lambda_sys = 0.0f64;
+
+    for &j in merit_order.iter() {
+        let b = bounds[j];
+        let span = b.upper - b.lower;
+        if span <= 0.0 {
+            merit_x[j] = b.lower;
+            continue;
+        }
+        if marginal_idx.is_none() {
+            if rem > span {
+                merit_x[j] = b.upper;
+                rem -= span;
+            } else {
+                // Strictly interior check to guarantee unique shadow price.
+                if rem <= 1e-9 || (span - rem) <= 1e-9 {
+                    return None;
+                }
+                merit_x[j] = b.lower + rem;
+                rem = 0.0;
+                marginal_idx = Some(j);
+                lambda_sys = objective[j];
+            }
+        } else {
+            merit_x[j] = b.lower;
+        }
+    }
+
+    let m_idx = marginal_idx?;
+    // Ensure no other active block with nonzero span shares the marginal cost (prevents flow ambiguity).
+    for j in 0..nv {
+        if j != m_idx
+            && (bounds[j].upper - bounds[j].lower) > 1e-12
+            && (objective[j] - lambda_sys).abs() <= 1e-11 * (1.0 + lambda_sys.abs())
+        {
+            return None;
+        }
+    }
+
+    let mut cx = NeumaierSum::new();
+    for j in 0..nv {
+        cx.add(objective[j] * merit_x[j]);
+    }
+    Some((lambda_sys, cx.total()))
+}
+
+/// Compact scalar summary returned per hour in parallel annual dispatch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AnnualHourSummary {
+    pub production_cost: f64,
+    pub load_payment: f64,
+    pub congestion_rent: f64,
+    pub energy_served_mw: f64,
+    pub system_lmp: f64,
+    pub energy_price: f64,
 }
 
 fn resolve_contingencies(
@@ -564,6 +721,715 @@ pub fn solve_sc_dcopf(
         config,
         &mut ws,
     )
+}
+
+/// Hot-path single-period SC-DCOPF for parallel annual dispatch:
+/// writes nodal LMPs into `out_bus_lmps`, generator dispatch into `out_dispatch`,
+/// and appends active binding constraints into `out_binding` while skipping unused
+/// voltage-angle BFS recovery and per-hour `Vec` allocations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_sc_dcopf_annual_hour(
+    grid: &PowerGrid,
+    ptdf: &PtdfMatrix,
+    lodf: Option<&LodfMatrix>,
+    ctx: &ScDcOpfContext,
+    demand: &[f64],
+    gen_pmax_scale: &[f64],
+    config: &ScDcOpfConfig,
+    ws: &mut ScDcOpfWorkspace,
+    out_bus_lmps: &mut [f64],
+    out_dispatch: &mut [f64],
+    out_binding: &mut Vec<BindingConstraint>,
+) -> Result<AnnualHourSummary> {
+    if config.formulation != DcOpfFormulation::PtdfBased || config.loss_model != LossModel::Lossless
+    {
+        let sol = solve_sc_dcopf_with_ctx(
+            grid,
+            ptdf,
+            lodf,
+            ctx,
+            Some(demand),
+            Some(gen_pmax_scale),
+            config,
+            ws,
+        )?;
+        for (dst, b) in out_bus_lmps.iter_mut().zip(sol.lmp.bus_lmps.iter()) {
+            *dst = b.total;
+        }
+        out_dispatch.copy_from_slice(&sol.dispatch_mw);
+        out_binding.extend_from_slice(&sol.binding_constraints);
+        let served: f64 = demand
+            .iter()
+            .zip(sol.load_shed_mw.iter())
+            .map(|(&pd, &sh)| pd - sh)
+            .sum();
+        return Ok(AnnualHourSummary {
+            production_cost: sol.total_cost,
+            load_payment: sol.lmp.settlement.total_load_payment,
+            congestion_rent: sol.lmp.settlement.merchandising_surplus_settlement,
+            energy_served_mw: served,
+            system_lmp: sol.lmp.load_weighted_lmp,
+            energy_price: sol.lmp.system_energy_price,
+        });
+    }
+
+    let n = grid.buses.len();
+    let l = ptdf.matrix.nrows();
+    let g_count = ctx.active_gen_indices.len();
+
+    ws.annual_obj.clear();
+    ws.annual_bounds.clear();
+    ws.annual_gen_base.clear();
+    ws.annual_gen_var_range.clear();
+    ws.annual_shed_cols.clear();
+
+    let mut obj_offset = NeumaierSum::new();
+    ws.p_const.fill(0.0);
+    let mut fixed_gen_total = NeumaierSum::new();
+
+    for (g_idx, &orig_g_idx) in ctx.active_gen_indices.iter().enumerate() {
+        let gen = &grid.generators[orig_g_idx];
+        let scale = gen_pmax_scale[g_idx];
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(DcopfError::InvalidParameter {
+                name: "gen_pmax_scale",
+                detail: format!("generator scale must be finite and >= 0, got {scale}"),
+            });
+        }
+        let b_idx = ctx.gen_bus_idx[g_idx];
+        let p_max_eff = gen.p_max_mw * scale;
+        let p_min_eff = gen.p_min_mw.min(p_max_eff);
+        let span = (p_max_eff - p_min_eff).max(0.0);
+        let v_start = ws.annual_obj.len();
+        let (base_mw, cost_offset) = match &gen.cost {
+            CostCurve::Linear { c1, c0 } => {
+                ws.annual_bounds.push(VarBound::boxed(p_min_eff, p_max_eff));
+                ws.annual_obj.push(*c1);
+                (0.0, *c0)
+            }
+            CostCurve::Quadratic { c2, c1, c0 } => {
+                if *c2 <= 0.0 || span <= 1e-12 {
+                    let slope = 2.0 * c2 * p_min_eff + c1;
+                    let offset =
+                        c0 + c2 * p_min_eff * p_min_eff + c1 * p_min_eff - slope * p_min_eff;
+                    ws.annual_bounds.push(VarBound::boxed(p_min_eff, p_max_eff));
+                    ws.annual_obj.push(slope);
+                    (0.0, offset)
+                } else {
+                    let k = config.quadratic_segments.max(1);
+                    let width = span / (k as f64);
+                    for s in 0..k {
+                        let q0 = p_min_eff + (s as f64) * width;
+                        let q1 = p_min_eff + ((s + 1) as f64) * width;
+                        ws.annual_bounds.push(VarBound::boxed(0.0, width));
+                        ws.annual_obj.push(c2 * (q0 + q1) + c1);
+                    }
+                    (p_min_eff, (c2 * p_min_eff + c1) * p_min_eff + c0)
+                }
+            }
+            CostCurve::PiecewiseLinear {
+                cost_at_pmin,
+                segments,
+            } => {
+                let mut rem = span;
+                for seg in segments {
+                    if rem <= 1e-12 {
+                        break;
+                    }
+                    let take = rem.min(seg.width_mw);
+                    if take > 0.0 {
+                        ws.annual_bounds.push(VarBound::boxed(0.0, take));
+                        ws.annual_obj.push(seg.marginal_cost);
+                        rem -= take;
+                    }
+                }
+                (p_min_eff, *cost_at_pmin)
+            }
+        };
+        let v_end = ws.annual_obj.len();
+        ws.annual_gen_base.push(base_mw);
+        ws.annual_gen_var_range.push((v_start, v_end));
+        obj_offset.add(cost_offset);
+        ws.p_const[b_idx] += base_mw;
+        fixed_gen_total.add(base_mw);
+    }
+
+    if let Some(voll) = config.load_shed_voll {
+        if !voll.is_finite() || voll < 0.0 {
+            return Err(DcopfError::InvalidParameter {
+                name: "load_shed_voll",
+                detail: format!("VoLL must be finite and >= 0, got {voll}"),
+            });
+        }
+        for &pd in demand {
+            if pd > 0.0 {
+                let col = ws.annual_obj.len();
+                ws.annual_bounds.push(VarBound::boxed(0.0, pd));
+                ws.annual_obj.push(voll);
+                ws.annual_shed_cols.push(Some(col));
+            } else {
+                ws.annual_shed_cols.push(None);
+            }
+        }
+    }
+
+    let next_col = ws.annual_obj.len();
+    let mut total_demand = NeumaierSum::new();
+    for (i, &pd) in demand.iter().enumerate() {
+        total_demand.add(pd);
+        ws.p_const[i] -= pd + ptdf.p_shift_mw[i];
+    }
+    let bal_rhs = total_demand.total() - fixed_gen_total.total();
+
+    ws.active_cuts.clear();
+    ws.cut_set.clear();
+    ws.load_shed_buf.fill(0.0);
+
+    let mut seed_cuts_from_merit = false;
+    if config.lp.method == LpMethod::Auto {
+        if let Some((lambda_sys, raw_cx)) = try_analytic_merit_order(
+            &ws.annual_obj,
+            &ws.annual_bounds,
+            bal_rhs,
+            &mut ws.merit_order,
+            &mut ws.cached_merit_obj,
+            &mut ws.merit_x,
+        ) {
+            ws.p_inj.fill(0.0);
+            for (g_idx, dst) in out_dispatch.iter_mut().enumerate().take(g_count) {
+                let (vs, ve) = ws.annual_gen_var_range[g_idx];
+                let mut pg = NeumaierSum::new();
+                pg.add(ws.annual_gen_base[g_idx]);
+                for &xv in &ws.merit_x[vs..ve] {
+                    pg.add(xv);
+                }
+                let p_val = pg.total();
+                *dst = p_val;
+                ws.p_inj[ctx.gen_bus_idx[g_idx]] += p_val;
+            }
+            if !ws.annual_shed_cols.is_empty() {
+                for (i, &pd) in demand.iter().enumerate().take(n) {
+                    let sh = ws.annual_shed_cols[i].map_or(0.0, |c| ws.merit_x[c]);
+                    ws.load_shed_buf[i] = sh;
+                    ws.p_inj[i] += sh - pd;
+                }
+            } else {
+                for (pinj, &pd) in ws.p_inj.iter_mut().zip(demand.iter()).take(n) {
+                    *pinj -= pd;
+                }
+            }
+
+            if ctx.has_p_shift {
+                ptdf.base_case_flows_into(&ws.p_inj, &mut ws.net_buf, &mut ws.flows_buf)?;
+            } else {
+                ptdf.matrix.matvec_into(&ws.p_inj, &mut ws.flows_buf)?;
+                for (f, &fs) in ws.flows_buf.iter_mut().zip(ptdf.f_shift_mw.iter()) {
+                    *f += fs;
+                }
+            }
+
+            ws.base_viols.clear();
+            for (ell, &f) in ws.flows_buf.iter().enumerate() {
+                if let Some(lim) = ctx.normal_limits[ell] {
+                    let excess = f.abs() - lim;
+                    if excess > config.violation_tol_mw {
+                        ws.base_viols.push((
+                            excess,
+                            CutKey {
+                                monitored: ell,
+                                contingency: None,
+                                is_upper: f >= 0.0,
+                            },
+                        ));
+                    }
+                }
+            }
+            ws.n1_viols.clear();
+            if !ctx.contingencies.is_empty() {
+                if let Some(lmat) = lodf {
+                    lmat.screen_contingencies_flat_into(
+                        &ws.flows_buf,
+                        &ctx.emerg_flat,
+                        &ctx.contingencies,
+                        config.violation_tol_mw,
+                        &mut ws.n1_viols,
+                    )?;
+                }
+            }
+
+            if ws.base_viols.is_empty() && ws.n1_viols.is_empty() {
+                // Exact uncongested optimum: all bus LMPs equal lambda_sys, zero heap allocations!
+                out_bus_lmps.fill(lambda_sys);
+                let mut total_load_payment = NeumaierSum::new();
+                let mut total_served = NeumaierSum::new();
+                for (&pd, &sh) in demand.iter().zip(ws.load_shed_buf.iter()).take(n) {
+                    let served_pd = pd - sh;
+                    total_load_payment.add(lambda_sys * served_pd);
+                    total_served.add(served_pd);
+                }
+                let mut total_gen_rev = NeumaierSum::new();
+                for &pg in out_dispatch.iter() {
+                    total_gen_rev.add(lambda_sys * pg);
+                }
+                let load_pay = total_load_payment.total();
+                let gen_rev = total_gen_rev.total();
+                return Ok(AnnualHourSummary {
+                    production_cost: obj_offset.total() + raw_cx,
+                    load_payment: load_pay,
+                    congestion_rent: load_pay - gen_rev,
+                    energy_served_mw: total_served.total(),
+                    system_lmp: lambda_sys,
+                    energy_price: lambda_sys,
+                });
+            }
+            seed_cuts_from_merit = true;
+        }
+    }
+
+    // Recycle constraint `terms` vectors inside `ws.lp_ws` (zero heap allocations across hours).
+    for c in ws.lp_ws.constraints.drain(..) {
+        ws.lp_terms_pool.push(c.terms);
+    }
+    ws.lp_ws.objective.clear();
+    ws.lp_ws.objective.extend_from_slice(&ws.annual_obj);
+    ws.lp_ws.objective_offset = obj_offset.total();
+    ws.lp_ws.bounds.clear();
+    ws.lp_ws.bounds.extend_from_slice(&ws.annual_bounds);
+    let mut bal_terms = ws
+        .lp_terms_pool
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(next_col));
+    bal_terms.clear();
+    for col in 0..next_col {
+        bal_terms.push((col, 1.0));
+    }
+    ws.lp_ws.constraints.push(LinearConstraint {
+        terms: bal_terms,
+        sense: Sense::Eq,
+        rhs: bal_rhs,
+    });
+
+    let append_cut = |key: CutKey,
+                      lp: &mut LpProblem,
+                      terms_pool: &mut Vec<Vec<(usize, f64)>>,
+                      active_cuts: &mut Vec<CutKey>,
+                      cut_set: &mut HashSet<CutKey>,
+                      otdf_buf: &mut [f64],
+                      p_const: &[f64],
+                      gen_var_range: &[(usize, usize)],
+                      shed_cols: &[Option<usize>]|
+     -> Result<bool> {
+        if !cut_set.insert(key) {
+            return Ok(false);
+        }
+        let sign = if key.is_upper { 1.0 } else { -1.0 };
+        let (sens_row, f_shift_eff, limit_mw): (&[f64], f64, f64) = match key.contingency {
+            None => {
+                let limit =
+                    ctx.normal_limits[key.monitored].ok_or(DcopfError::InvalidParameter {
+                        name: "rate_a_mw",
+                        detail: format!("branch {} has no finite normal limit", key.monitored),
+                    })?;
+                (
+                    ptdf.matrix.row_slice(key.monitored)?,
+                    ptdf.f_shift_mw[key.monitored],
+                    limit,
+                )
+            }
+            Some(k) => {
+                let lmat = lodf.ok_or(DcopfError::InvalidParameter {
+                    name: "lodf",
+                    detail: String::from("missing LodfMatrix for N-1 cut"),
+                })?;
+                let limit =
+                    ctx.emergency_limits[key.monitored].ok_or(DcopfError::InvalidParameter {
+                        name: "rate_c_mw",
+                        detail: format!("branch {} has no finite emergency limit", key.monitored),
+                    })?;
+                let lodf_lk = lmat.otdf_row_into(ptdf, key.monitored, k, otdf_buf)?;
+                let f_sh = ptdf.f_shift_mw[key.monitored] + lodf_lk * ptdf.f_shift_mw[k];
+                (&otdf_buf[..n], f_sh, limit)
+            }
+        };
+
+        let const_flow = f_shift_eff + dot_unrolled4(sens_row, p_const);
+        let mut terms = terms_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(g_count));
+        terms.clear();
+        for (g_idx, &(vs, ve)) in gen_var_range.iter().enumerate() {
+            let coeff = sign * sens_row[ctx.gen_bus_idx[g_idx]];
+            if coeff.abs() > 1e-15 {
+                for col in vs..ve {
+                    terms.push((col, coeff));
+                }
+            }
+        }
+        if !shed_cols.is_empty() {
+            for (i, col_opt) in shed_cols.iter().enumerate() {
+                if let Some(col) = *col_opt {
+                    let coeff = sign * sens_row[i];
+                    if coeff.abs() > 1e-15 {
+                        terms.push((col, coeff));
+                    }
+                }
+            }
+        }
+        lp.constraints.push(LinearConstraint {
+            terms,
+            sense: Sense::Le,
+            rhs: limit_mw - sign * const_flow,
+        });
+        active_cuts.push(key);
+        Ok(true)
+    };
+
+    if seed_cuts_from_merit {
+        ws.base_viols.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for idx in 0..ws.base_viols.len() {
+            let key = ws.base_viols[idx].1;
+            let _ = append_cut(
+                key,
+                &mut ws.lp_ws,
+                &mut ws.lp_terms_pool,
+                &mut ws.active_cuts,
+                &mut ws.cut_set,
+                &mut ws.otdf_buf,
+                &ws.p_const,
+                &ws.annual_gen_var_range,
+                &ws.annual_shed_cols,
+            )?;
+        }
+        let take_n = ws.n1_viols.len().min(32);
+        for idx in 0..take_n {
+            let v = ws.n1_viols[idx];
+            let key = CutKey {
+                monitored: v.monitored_branch,
+                contingency: Some(v.outaged_branch),
+                is_upper: v.post_flow_mw >= 0.0,
+            };
+            let _ = append_cut(
+                key,
+                &mut ws.lp_ws,
+                &mut ws.lp_terms_pool,
+                &mut ws.active_cuts,
+                &mut ws.cut_set,
+                &mut ws.otdf_buf,
+                &ws.p_const,
+                &ws.annual_gen_var_range,
+                &ws.annual_shed_cols,
+            )?;
+        }
+    }
+
+    let mut final_obj = f64::NAN;
+    let mut solved_once = false;
+    let max_rounds = config.max_cut_rounds.max(1);
+    for round in 0..max_rounds {
+        let outcome = solve_lp_compact_into(
+            &ws.lp_ws,
+            &config.lp,
+            &mut ws.simplex_scratch,
+            &mut ws.lp_sol_x,
+            &mut ws.lp_sol_duals,
+        )?;
+        match outcome.status {
+            LpStatus::Optimal => {}
+            LpStatus::Infeasible => {
+                return Err(DcopfError::Infeasible {
+                    context: "dcopf::solve_ptdf_based",
+                    residual: outcome.residuals.primal_residual,
+                });
+            }
+            LpStatus::Unbounded => {
+                return Err(DcopfError::Unbounded {
+                    context: "dcopf::solve_ptdf_based",
+                });
+            }
+            LpStatus::IterationLimit | LpStatus::NumericalFailure => {
+                return Err(DcopfError::ConvergenceFailure {
+                    algorithm: "dcopf_lp",
+                    iterations: outcome.iterations,
+                    residual: outcome
+                        .residuals
+                        .primal_residual
+                        .max(outcome.residuals.relative_gap),
+                });
+            }
+        }
+
+        ws.p_inj.fill(0.0);
+        for (g_idx, dst) in out_dispatch.iter_mut().enumerate().take(g_count) {
+            let (vs, ve) = ws.annual_gen_var_range[g_idx];
+            let mut pg = NeumaierSum::new();
+            pg.add(ws.annual_gen_base[g_idx]);
+            for &xv in &ws.lp_sol_x[vs..ve] {
+                pg.add(xv);
+            }
+            let p_val = pg.total();
+            *dst = p_val;
+            ws.p_inj[ctx.gen_bus_idx[g_idx]] += p_val;
+        }
+        if !ws.annual_shed_cols.is_empty() {
+            for (i, &pd) in demand.iter().enumerate().take(n) {
+                let sh = ws.annual_shed_cols[i].map_or(0.0, |c| ws.lp_sol_x[c]);
+                ws.load_shed_buf[i] = sh;
+                ws.p_inj[i] += sh - pd;
+            }
+        } else {
+            for (pinj, &pd) in ws.p_inj.iter_mut().zip(demand.iter()).take(n) {
+                *pinj -= pd;
+            }
+        }
+
+        if ctx.has_p_shift {
+            ptdf.base_case_flows_into(&ws.p_inj, &mut ws.net_buf, &mut ws.flows_buf)?;
+        } else {
+            ptdf.matrix.matvec_into(&ws.p_inj, &mut ws.flows_buf)?;
+            for (f, &fs) in ws.flows_buf.iter_mut().zip(ptdf.f_shift_mw.iter()) {
+                *f += fs;
+            }
+        }
+
+        let mut new_cuts_added = 0usize;
+        let mut max_viol = 0.0f64;
+        ws.base_viols.clear();
+        for (ell, &f) in ws.flows_buf.iter().enumerate() {
+            if let Some(lim) = ctx.normal_limits[ell] {
+                let excess = f.abs() - lim;
+                if excess > max_viol {
+                    max_viol = excess;
+                }
+                if excess > config.violation_tol_mw {
+                    ws.base_viols.push((
+                        excess,
+                        CutKey {
+                            monitored: ell,
+                            contingency: None,
+                            is_upper: f >= 0.0,
+                        },
+                    ));
+                }
+            }
+        }
+        ws.base_viols.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for idx in 0..ws.base_viols.len() {
+            let key = ws.base_viols[idx].1;
+            if append_cut(
+                key,
+                &mut ws.lp_ws,
+                &mut ws.lp_terms_pool,
+                &mut ws.active_cuts,
+                &mut ws.cut_set,
+                &mut ws.otdf_buf,
+                &ws.p_const,
+                &ws.annual_gen_var_range,
+                &ws.annual_shed_cols,
+            )? {
+                new_cuts_added += 1;
+            }
+        }
+
+        if !ctx.contingencies.is_empty() {
+            if let Some(lmat) = lodf {
+                lmat.screen_contingencies_flat_into(
+                    &ws.flows_buf,
+                    &ctx.emerg_flat,
+                    &ctx.contingencies,
+                    config.violation_tol_mw,
+                    &mut ws.n1_viols,
+                )?;
+                if let Some(worst) = ws.n1_viols.first() {
+                    if worst.violation_mw > max_viol {
+                        max_viol = worst.violation_mw;
+                    }
+                }
+                let take_n = ws.n1_viols.len().min(32);
+                for idx in 0..take_n {
+                    let v = ws.n1_viols[idx];
+                    let key = CutKey {
+                        monitored: v.monitored_branch,
+                        contingency: Some(v.outaged_branch),
+                        is_upper: v.post_flow_mw >= 0.0,
+                    };
+                    if append_cut(
+                        key,
+                        &mut ws.lp_ws,
+                        &mut ws.lp_terms_pool,
+                        &mut ws.active_cuts,
+                        &mut ws.cut_set,
+                        &mut ws.otdf_buf,
+                        &ws.p_const,
+                        &ws.annual_gen_var_range,
+                        &ws.annual_shed_cols,
+                    )? {
+                        new_cuts_added += 1;
+                    }
+                }
+            }
+        }
+
+        final_obj = outcome.objective_value;
+        solved_once = true;
+        if new_cuts_added == 0 {
+            break;
+        }
+        if round + 1 == max_rounds {
+            return Err(DcopfError::ConvergenceFailure {
+                algorithm: "lazy_sc_dcopf",
+                iterations: round + 1,
+                residual: max_viol,
+            });
+        }
+    }
+
+    if !solved_once {
+        return Err(DcopfError::ConvergenceFailure {
+            algorithm: "lazy_sc_dcopf",
+            iterations: max_rounds,
+            residual: f64::INFINITY,
+        });
+    }
+
+    // Extract binding constraints into reusable `ws.binding_buf`.
+    let lambda_sys = ws.lp_sol_duals[0];
+    ws.binding_buf.clear();
+    for (cut_idx, key) in ws.active_cuts.iter().enumerate() {
+        let dual_val = ws.lp_sol_duals[cut_idx + 1];
+        let mu = (-dual_val).max(0.0);
+        let (flow, limit) = match key.contingency {
+            None => (
+                ws.flows_buf[key.monitored],
+                ctx.normal_limits[key.monitored].unwrap_or(f64::INFINITY),
+            ),
+            Some(k) => {
+                let lmat = lodf.ok_or(DcopfError::InvalidParameter {
+                    name: "lodf",
+                    detail: String::from("missing LodfMatrix"),
+                })?;
+                let post = ws.flows_buf[key.monitored]
+                    + lmat.matrix.get(key.monitored, k)? * ws.flows_buf[k];
+                (
+                    post,
+                    ctx.emergency_limits[key.monitored].unwrap_or(f64::INFINITY),
+                )
+            }
+        };
+        if mu > 1e-11 || (flow.abs() >= limit - 1e-6) {
+            if let Some(existing) = ws.binding_buf.iter_mut().find(|bc| {
+                bc.monitored_branch == key.monitored && bc.contingency_branch == key.contingency
+            }) {
+                if key.is_upper {
+                    existing.mu_pos += mu;
+                } else {
+                    existing.mu_neg += mu;
+                }
+            } else {
+                ws.binding_buf.push(BindingConstraint {
+                    monitored_branch: key.monitored,
+                    contingency_branch: key.contingency,
+                    flow_mw: flow,
+                    limit_mw: limit,
+                    mu_pos: if key.is_upper { mu } else { 0.0 },
+                    mu_neg: if key.is_upper { 0.0 } else { mu },
+                });
+            }
+        }
+    }
+
+    // Compute exact lossless nodal LMPs directly into `out_bus_lmps` (zero heap allocations).
+    ws.cong_slack_buf.fill(0.0);
+    for bc in &ws.binding_buf {
+        if bc.monitored_branch >= l {
+            return Err(DcopfError::IndexOutOfBounds {
+                entity: "binding.monitored_branch",
+                index: bc.monitored_branch,
+                len: l,
+            });
+        }
+        let net_mu = bc.mu_pos - bc.mu_neg;
+        if net_mu == 0.0 {
+            continue;
+        }
+        match bc.contingency_branch {
+            None => {
+                let h_row = ptdf.matrix.row_slice(bc.monitored_branch)?;
+                crate::linalg::axpy_unrolled4(&mut ws.cong_slack_buf, -net_mu, h_row);
+            }
+            Some(k) => {
+                let lmat = lodf.ok_or(DcopfError::InvalidParameter {
+                    name: "lodf",
+                    detail: String::from("missing LodfMatrix for N-1 LMP"),
+                })?;
+                let _ = lmat.otdf_row_into(ptdf, bc.monitored_branch, k, &mut ws.otdf_buf[..n])?;
+                crate::linalg::axpy_unrolled4(&mut ws.cong_slack_buf, -net_mu, &ws.otdf_buf[..n]);
+            }
+        }
+    }
+    for (dst, &cs) in out_bus_lmps
+        .iter_mut()
+        .zip(ws.cong_slack_buf.iter())
+        .take(n)
+    {
+        *dst = lambda_sys + cs;
+    }
+
+    let system_energy_price = match &config.reference_hub {
+        ReferenceHub::SlackBus => out_bus_lmps[ptdf.slack_index],
+        ReferenceHub::LoadWeightedHub => {
+            let mut total_pd = NeumaierSum::new();
+            let mut weighted = NeumaierSum::new();
+            for (&pd, &lmp_i) in demand.iter().zip(out_bus_lmps.iter()) {
+                let w = pd.max(0.0);
+                total_pd.add(w);
+                weighted.add(w * lmp_i);
+            }
+            let tot = total_pd.total();
+            if tot > 0.0 {
+                weighted.total() / tot
+            } else {
+                crate::linalg::sum_unrolled4(out_bus_lmps) / (n as f64)
+            }
+        }
+        ReferenceHub::CustomWeights(w) => dot_unrolled4(w, out_bus_lmps),
+    };
+
+    let mut lw_num = NeumaierSum::new();
+    let mut lw_den = NeumaierSum::new();
+    let mut total_load_payment = NeumaierSum::new();
+    let mut total_served = NeumaierSum::new();
+    for i in 0..n {
+        let lmp_i = out_bus_lmps[i];
+        let served_pd = demand[i] - ws.load_shed_buf[i];
+        if served_pd > 0.0 {
+            lw_num.add(lmp_i * served_pd);
+            lw_den.add(served_pd);
+        }
+        total_load_payment.add(lmp_i * served_pd);
+        total_served.add(served_pd);
+    }
+    let load_weighted_lmp = if lw_den.total() > 0.0 {
+        lw_num.total() / lw_den.total()
+    } else {
+        crate::linalg::sum_unrolled4(out_bus_lmps) / (n as f64)
+    };
+    let mut total_gen_rev = NeumaierSum::new();
+    for (&b_idx, &pg) in ctx.gen_bus_idx.iter().zip(out_dispatch.iter()) {
+        total_gen_rev.add(out_bus_lmps[b_idx] * pg);
+    }
+    let load_pay = total_load_payment.total();
+    let gen_rev = total_gen_rev.total();
+
+    out_binding.extend_from_slice(&ws.binding_buf);
+
+    Ok(AnnualHourSummary {
+        production_cost: final_obj,
+        load_payment: load_pay,
+        congestion_rent: load_pay - gen_rev,
+        energy_served_mw: total_served.total(),
+        system_lmp: load_weighted_lmp,
+        energy_price: system_energy_price,
+    })
 }
 
 /// Hot-path single-period SC-DCOPF reusing precomputed [`ScDcOpfContext`] and per-thread
@@ -822,9 +1688,174 @@ fn solve_ptdf_based(
     let mut max_base_viol = 0.0f64;
     let mut max_n1_viol = 0.0f64;
 
+    // Exact analytic Round-0 merit-order fast path for LpMethod::Auto.
+    let mut analytic_solution: Option<(f64, f64)> = None;
+    if config.lp.method == LpMethod::Auto {
+        let bal_rhs = lp.constraints[0].rhs;
+        if let Some((lambda_sys, raw_cx)) = try_analytic_merit_order(
+            &lp.objective,
+            &lp.bounds,
+            bal_rhs,
+            &mut ws.merit_order,
+            &mut ws.cached_merit_obj,
+            &mut ws.merit_x,
+        ) {
+            ws.p_inj.fill(0.0);
+            for (g_idx, blk) in gen_blocks.iter().enumerate() {
+                let mut pg = NeumaierSum::new();
+                pg.add(blk.base_mw);
+                for &(col, _, _) in &blk.vars {
+                    pg.add(ws.merit_x[col]);
+                }
+                let p_val = pg.total();
+                final_dispatch[g_idx] = p_val;
+                ws.p_inj[blk.bus_idx] += p_val;
+            }
+            for i in 0..n {
+                let sh = shed_cols[i].map_or(0.0, |c| ws.merit_x[c]);
+                final_load_shed[i] = sh;
+                ws.p_inj[i] += sh - demand[i];
+            }
+
+            ptdf.base_case_flows_into(&ws.p_inj, &mut ws.net_buf, &mut final_flows)?;
+
+            max_base_viol = 0.0;
+            ws.base_viols.clear();
+            for (ell, &f) in final_flows.iter().enumerate() {
+                if let Some(lim) = ctx.normal_limits[ell] {
+                    let excess = f.abs() - lim;
+                    if excess > max_base_viol {
+                        max_base_viol = excess;
+                    }
+                    if excess > config.violation_tol_mw {
+                        ws.base_viols.push((
+                            excess,
+                            CutKey {
+                                monitored: ell,
+                                contingency: None,
+                                is_upper: f >= 0.0,
+                            },
+                        ));
+                    }
+                }
+            }
+            max_n1_viol = 0.0;
+            ws.n1_viols.clear();
+            if !ctx.contingencies.is_empty() {
+                if let Some(lmat) = lodf {
+                    lmat.screen_contingencies_flat_into(
+                        &final_flows,
+                        &ctx.emerg_flat,
+                        &ctx.contingencies,
+                        config.violation_tol_mw,
+                        &mut ws.n1_viols,
+                    )?;
+                    if let Some(worst) = ws.n1_viols.first() {
+                        max_n1_viol = worst.violation_mw;
+                    }
+                }
+            }
+
+            if ws.base_viols.is_empty() && ws.n1_viols.is_empty() {
+                cut_rounds = 1;
+                analytic_solution = Some((lambda_sys, lp.objective_offset + raw_cx));
+            } else {
+                // Seed Round-0 discovered cuts directly into LP, skipping the Round-0 LP solve.
+                ws.base_viols.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for idx in 0..ws.base_viols.len() {
+                    let key = ws.base_viols[idx].1;
+                    let _ = append_cut(
+                        key,
+                        &mut lp,
+                        &mut active_cuts,
+                        &mut cut_set,
+                        &mut ws.otdf_buf,
+                        &ws.p_const,
+                    )?;
+                }
+                let take_n = ws.n1_viols.len().min(32);
+                for idx in 0..take_n {
+                    let v = ws.n1_viols[idx];
+                    let key = CutKey {
+                        monitored: v.monitored_branch,
+                        contingency: Some(v.outaged_branch),
+                        is_upper: v.post_flow_mw >= 0.0,
+                    };
+                    let _ = append_cut(
+                        key,
+                        &mut lp,
+                        &mut active_cuts,
+                        &mut cut_set,
+                        &mut ws.otdf_buf,
+                        &ws.p_const,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some((lambda_sys, total_cost)) = analytic_solution {
+        let binding_constraints: Vec<BindingConstraint> = Vec::new();
+        let lmp_input = LmpInput {
+            grid,
+            ptdf,
+            lodf,
+            lambda_sys,
+            binding: &binding_constraints,
+            dispatch_mw: &final_dispatch,
+            total_cost,
+            hub: config.reference_hub.clone(),
+            loss_model: config.loss_model,
+        };
+        let lmp = decompose_lmp_precomputed(
+            &lmp_input,
+            &ctx.gen_bus_idx,
+            demand,
+            &final_load_shed,
+            None,
+            &mut ws.otdf_buf,
+        )?;
+        let bus_angles_rad = ctx.recover_angles_into(ptdf, &final_flows, ws);
+        let mut sum_gen = NeumaierSum::new();
+        for &p in &final_dispatch {
+            sum_gen.add(p);
+        }
+        let mut sum_shed = NeumaierSum::new();
+        for &s in &final_load_shed {
+            sum_shed.add(s);
+        }
+        let power_balance_error_mw =
+            (sum_gen.total() + sum_shed.total() - total_demand.total()).abs();
+        let audit = KktAudit {
+            power_balance_error_mw,
+            max_base_flow_violation_mw: max_base_viol.max(0.0),
+            max_n1_flow_violation_mw: max_n1_viol.max(0.0),
+            lp_residuals: LpResiduals {
+                primal_residual: power_balance_error_mw,
+                bound_residual: 0.0,
+                dual_residual: 0.0,
+                relative_gap: 0.0,
+            },
+            merchandising_surplus_error: lmp.settlement.settlement_identity_error,
+        };
+        return Ok(DcOpfSolution {
+            dispatch_mw: final_dispatch,
+            load_shed_mw: final_load_shed,
+            bus_angles_rad,
+            branch_flows_mw: final_flows,
+            total_cost,
+            lmp,
+            binding_constraints,
+            cut_rounds,
+            total_lp_iterations,
+            lp_method_used: LpMethod::RevisedSimplex,
+            audit,
+        });
+    }
+
     for round in 0..config.max_cut_rounds.max(1) {
         cut_rounds = round + 1;
-        let sol = solve_lp(&lp, &config.lp)?;
+        let sol = solve_lp_with_scratch(&lp, &config.lp, &mut ws.simplex_scratch)?;
         total_lp_iterations += sol.iterations;
 
         match sol.status {
@@ -1230,7 +2261,7 @@ fn solve_angle_based(
 
     for round in 0..config.max_cut_rounds.max(1) {
         cut_rounds = round + 1;
-        let sol = solve_lp(&lp, &config.lp)?;
+        let sol = solve_lp_with_scratch(&lp, &config.lp, &mut ws.simplex_scratch)?;
         total_lp_iterations += sol.iterations;
 
         match sol.status {
@@ -1988,10 +3019,11 @@ pub(crate) fn solve_multi_period_precomputed(
     let mut net_buf = vec![0.0; n];
     let mut otdf_buf = vec![0.0; n];
     let mut n1_viols_buf: Vec<ContingencyViolation> = Vec::with_capacity(64.min(l));
+    let mut mp_simplex_scratch = SimplexScratch::new(lp.num_constraints(), lp.num_vars());
 
     for round in 0..config.base.max_cut_rounds.max(1) {
         cut_rounds = round + 1;
-        let sol = solve_lp(&lp, &config.base.lp)?;
+        let sol = solve_lp_with_scratch(&lp, &config.base.lp, &mut mp_simplex_scratch)?;
         total_lp_iterations += sol.iterations;
 
         match sol.status {

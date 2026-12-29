@@ -188,6 +188,10 @@ fn cli_bench_reports_cold_and_warm_median_timings() {
 
     assert!(json.contains("\"cold_ms\""));
     assert!(json.contains("\"median_ms\""));
+    assert!(json.contains("\"scale_ms_median\""));
+    assert!(json.contains("\"threads_scaling\""));
+    assert!(json.contains("\"threads_1_ms\""));
+    assert!(json.contains("\"threads_n_ms\""));
     assert!(json.contains("\"warm_runs_ms\""));
     assert!(json.contains("\"runs\": 2"));
 }
@@ -230,6 +234,42 @@ fn cli_ptdf_solve_and_annual_subcommands_succeed() {
     let a_str = String::from_utf8_lossy(&a_out.stdout);
     assert!(a_str.contains("\"hours\":24"));
     assert!(a_str.contains("\"total_production_cost\""));
+}
+
+#[test]
+fn cli_scale_bench_reports_1_2_4_8_threads_and_determinism() {
+    let out_file = temp_file("scale_bench.json");
+    let out = run_cli(&[
+        "scale-bench",
+        "--grid",
+        "ieee14",
+        "--hours",
+        "48",
+        "--runs",
+        "1",
+        "--thread-list",
+        "1,2,4,8",
+        "--output",
+        &out_file.to_string_lossy(),
+    ]);
+    assert!(
+        out.status.success(),
+        "scale-bench failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = fs::read_to_string(&out_file).expect("missing scale-bench output file");
+    let _ = fs::remove_file(&out_file);
+
+    assert!(json.contains("\"mode\": \"multi_threaded_scaling_benchmark\""));
+    assert!(json.contains("\"single_thread_median_ms\""));
+    assert!(json.contains("\"max_speedup_vs_1t\""));
+    assert!(json.contains("\"end_to_end_scaling\""));
+    assert!(json.contains("\"compute_only_scaling\""));
+    assert!(json.contains("\"threads\": 1"));
+    assert!(json.contains("\"threads\": 2"));
+    assert!(json.contains("\"threads\": 4"));
+    assert!(json.contains("\"threads\": 8"));
+    assert!(json.contains("\"thread_determinism_cost_max_abs_diff\": 0"));
 }
 
 #[test]

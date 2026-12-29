@@ -7,7 +7,7 @@
 use crate::error::{DcopfError, Result};
 use crate::linalg::{
     axpy_unrolled4, CooTriplet, CscMatrix, CsrMatrix, NeumaierSum, OrderingMethod, SparseCholesky,
-    SparseCholeskyWorkspace, SparseLu,
+    SparseCholeskyWorkspace, SparseLu, SparseLuWorkspace,
 };
 
 /// Linear constraint relation sense.
@@ -299,8 +299,15 @@ pub struct LpSolution {
     pub iterations: usize,
 }
 
-/// Computes exact primal objective, reduced costs, and KKT residuals for any `(x, duals)`.
-fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>, LpResiduals) {
+/// Computes exact primal objective, reduced costs (into caller buffer `rc_out`), and KKT residuals
+/// reusing `aty_buf` (zero heap allocations).
+fn evaluate_kkt_into(
+    problem: &LpProblem,
+    x: &[f64],
+    duals: &[f64],
+    aty: &mut Vec<NeumaierSum>,
+    rc_out: &mut Vec<f64>,
+) -> (f64, LpResiduals) {
     let n = problem.num_vars();
     let m = problem.num_constraints();
 
@@ -313,7 +320,8 @@ fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>
 
     let mut primal_res = 0.0f64;
     let mut dual_res = 0.0f64;
-    let mut aty = vec![NeumaierSum::new(); n];
+    aty.clear();
+    aty.resize(n, NeumaierSum::new());
     let mut dual_obj = NeumaierSum::new();
     dual_obj.add(problem.objective_offset);
 
@@ -343,7 +351,8 @@ fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>
     }
 
     let mut bound_res = 0.0f64;
-    let mut reduced_costs = Vec::with_capacity(n);
+    rc_out.clear();
+    rc_out.reserve(n.saturating_sub(rc_out.capacity()));
     for j in 0..n {
         let b = problem.bounds[j];
         let xj = x[j];
@@ -355,7 +364,7 @@ fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>
         }
 
         let sj = problem.objective[j] - aty[j].total();
-        reduced_costs.push(sj);
+        rc_out.push(sj);
 
         let fixed = b.lower.is_finite() && b.upper.is_finite() && (b.upper - b.lower).abs() == 0.0;
         if fixed {
@@ -391,7 +400,6 @@ fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>
 
     (
         z_p,
-        reduced_costs,
         LpResiduals {
             primal_residual: primal_res,
             bound_residual: bound_res,
@@ -399,6 +407,24 @@ fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>
             relative_gap: rel_gap,
         },
     )
+}
+
+/// Computes exact primal objective, reduced costs, and KKT residuals reusing `aty_buf`.
+fn evaluate_kkt_with_buf(
+    problem: &LpProblem,
+    x: &[f64],
+    duals: &[f64],
+    aty: &mut Vec<NeumaierSum>,
+) -> (f64, Vec<f64>, LpResiduals) {
+    let mut rc = Vec::with_capacity(problem.num_vars());
+    let (z_p, res) = evaluate_kkt_into(problem, x, duals, aty, &mut rc);
+    (z_p, rc, res)
+}
+
+/// Computes exact primal objective, reduced costs, and KKT residuals for any `(x, duals)`.
+fn evaluate_kkt(problem: &LpProblem, x: &[f64], duals: &[f64]) -> (f64, Vec<f64>, LpResiduals) {
+    let mut aty = Vec::new();
+    evaluate_kkt_with_buf(problem, x, duals, &mut aty)
 }
 
 /// Solves a 0-constraint box-bounded LP analytically.
@@ -512,43 +538,45 @@ fn sparse_col_dot(rows: &[usize], vals: &[f64], vec: &[f64]) -> f64 {
 
 /// Contiguous flat CSC column storage for Revised Simplex (zero `Vec<Vec<...>>`).
 struct FlatSimplexCols {
-    col_ptr: Vec<usize>,
-    row_idx: Vec<usize>,
-    values: Vec<f64>,
+    csc: CscMatrix,
 }
 
 impl FlatSimplexCols {
-    fn from_csc(csc: CscMatrix, extra_cols: usize) -> Self {
-        let mut col_ptr = csc.col_ptr;
-        let mut row_idx = csc.row_idx;
-        let mut values = csc.values;
-        col_ptr.reserve(extra_cols);
-        row_idx.reserve(extra_cols);
-        values.reserve(extra_cols);
+    fn with_capacity(ncols: usize, nnz: usize) -> Self {
         Self {
-            col_ptr,
-            row_idx,
-            values,
+            csc: CscMatrix::with_capacities(ncols, nnz),
         }
+    }
+
+    fn assemble_from_triplets(
+        &mut self,
+        nrows: usize,
+        ncols: usize,
+        triplets: &[CooTriplet],
+        lu_ws: &mut SparseLuWorkspace,
+    ) -> Result<()> {
+        self.csc
+            .assemble_from_triplets_into(nrows, ncols, triplets, lu_ws)
     }
 
     #[inline]
     fn num_cols(&self) -> usize {
-        self.col_ptr.len().saturating_sub(1)
+        self.csc.col_ptr.len().saturating_sub(1)
     }
 
     #[inline]
     fn col_slices(&self, j: usize) -> (&[usize], &[f64]) {
-        let s = self.col_ptr[j];
-        let e = self.col_ptr[j + 1];
-        (&self.row_idx[s..e], &self.values[s..e])
+        let s = self.csc.col_ptr[j];
+        let e = self.csc.col_ptr[j + 1];
+        (&self.csc.row_idx[s..e], &self.csc.values[s..e])
     }
 
     fn push_unit_col(&mut self, row: usize, val: f64) -> usize {
         let idx = self.num_cols();
-        self.row_idx.push(row);
-        self.values.push(val);
-        self.col_ptr.push(self.row_idx.len());
+        self.csc.row_idx.push(row);
+        self.csc.values.push(val);
+        self.csc.col_ptr.push(self.csc.row_idx.len());
+        self.csc.ncols = idx + 1;
         idx
     }
 }
@@ -566,6 +594,8 @@ struct SimplexWork {
     lu_work: Vec<f64>,
     btran_tmp: Vec<f64>,
     triplets: Vec<CooTriplet>,
+    b_csc: CscMatrix,
+    lu_ws: SparseLuWorkspace,
 }
 
 impl SimplexWork {
@@ -582,13 +612,37 @@ impl SimplexWork {
             lu_work: vec![0.0; m],
             btran_tmp: vec![0.0; m],
             triplets: Vec::with_capacity(m * 4),
+            b_csc: CscMatrix::with_capacities(m, m * 4),
+            lu_ws: SparseLuWorkspace::with_capacity(m),
         }
+    }
+
+    fn prepare(&mut self, m: usize) {
+        self.c_b.resize(m, 0.0);
+        self.pi.resize(m, 0.0);
+        self.d.resize(m, 0.0);
+        self.col_buf.resize(m, 0.0);
+        self.ep_buf.resize(m, 0.0);
+        self.row_p.resize(m, 0.0);
+        self.r_buf.resize(m, 0.0);
+        self.xb_buf.resize(m, 0.0);
+        self.lu_work.resize(m, 0.0);
+        self.btran_tmp.resize(m, 0.0);
     }
 }
 
-/// Product-form basis factorization $B = B_0 E_1 E_2 \dots E_k$ with sparse LU base $B_0$
-/// and a flat contiguous eta arena (zero per-pivot heap allocations).
+/// Basis size threshold below which Revised Simplex uses a direct dense partial-pivot LU
+/// buffer (bypassing COO triplet assembly, CSC counting sort, and DFS reachability).
+const DENSE_BASIS_MAX: usize = 16;
+
+/// Product-form basis factorization $B = B_0 E_1 E_2 \dots E_k$ with either a fast dense
+/// partial-pivot LU base (`m <= 16`) or sparse LU base (`m > 16`) plus a flat contiguous
+/// eta arena (zero per-pivot and zero per-refactor heap allocations).
 struct SimplexBasis {
+    use_dense: bool,
+    dense_m: usize,
+    dense_lu: Vec<f64>,
+    dense_piv: Vec<usize>,
     lu: SparseLu,
     eta_piv_row: Vec<usize>,
     eta_piv_val: Vec<f64>,
@@ -598,38 +652,22 @@ struct SimplexBasis {
 }
 
 impl SimplexBasis {
-    fn factorize(
-        m: usize,
-        cols: &FlatSimplexCols,
-        basic: &[usize],
-        triplets: &mut Vec<CooTriplet>,
-    ) -> Result<Self> {
-        triplets.clear();
-        for (b_pos, &col_idx) in basic.iter().enumerate() {
-            let (rows, vals) = cols.col_slices(col_idx);
-            for (&row, &val) in rows.iter().zip(vals.iter()) {
-                triplets.push(CooTriplet {
-                    row,
-                    col: b_pos,
-                    value: val,
-                });
-            }
-        }
-        let b_csc = CscMatrix::from_triplets(m, m, triplets)?;
-        let lu = match SparseLu::factorize(&b_csc, 0.1) {
-            Ok(f) => f,
-            Err(_) => SparseLu::factorize(&b_csc, 1.0)?,
-        };
+    fn with_capacity(m: usize) -> Self {
         let mut eta_ptr = Vec::with_capacity(64);
         eta_ptr.push(0);
-        Ok(Self {
-            lu,
+        let d_cap = m.min(DENSE_BASIS_MAX);
+        Self {
+            use_dense: false,
+            dense_m: 0,
+            dense_lu: Vec::with_capacity(d_cap * d_cap),
+            dense_piv: Vec::with_capacity(d_cap),
+            lu: SparseLu::with_capacity(m),
             eta_piv_row: Vec::with_capacity(64),
             eta_piv_val: Vec::with_capacity(64),
             eta_ptr,
             eta_row: Vec::with_capacity(m * 4),
             eta_val: Vec::with_capacity(m * 4),
-        })
+        }
     }
 
     fn refactorize_in_place(
@@ -637,24 +675,98 @@ impl SimplexBasis {
         m: usize,
         cols: &FlatSimplexCols,
         basic: &[usize],
-        triplets: &mut Vec<CooTriplet>,
+        ws: &mut SimplexWork,
     ) -> Result<()> {
-        triplets.clear();
-        for (b_pos, &col_idx) in basic.iter().enumerate() {
-            let (rows, vals) = cols.col_slices(col_idx);
-            for (&row, &val) in rows.iter().zip(vals.iter()) {
-                triplets.push(CooTriplet {
-                    row,
-                    col: b_pos,
-                    value: val,
-                });
+        if m <= DENSE_BASIS_MAX {
+            self.use_dense = true;
+            self.dense_m = m;
+            self.dense_lu.clear();
+            self.dense_lu.resize(m * m, 0.0);
+            self.dense_piv.clear();
+            self.dense_piv.extend(0..m);
+
+            for (b_pos, &col_idx) in basic.iter().enumerate() {
+                let (rows, vals) = cols.col_slices(col_idx);
+                for (&row, &val) in rows.iter().zip(vals.iter()) {
+                    if !val.is_finite() {
+                        return Err(DcopfError::NonFiniteValue {
+                            context: "SimplexBasis::dense_lu",
+                            value: val,
+                        });
+                    }
+                    self.dense_lu[row * m + b_pos] += val;
+                }
+            }
+
+            let mut norm_inf = 0.0f64;
+            for i in 0..m {
+                let mut rs = 0.0f64;
+                for j in 0..m {
+                    rs += self.dense_lu[i * m + j].abs();
+                }
+                if rs > norm_inf {
+                    norm_inf = rs;
+                }
+            }
+            let sing_tol = 1e-14 * if norm_inf > 0.0 { norm_inf } else { 1.0 };
+
+            let lu = &mut self.dense_lu;
+            let piv = &mut self.dense_piv;
+            for k in 0..m {
+                let mut best_row = k;
+                let mut best_abs = lu[k * m + k].abs();
+                for i in (k + 1)..m {
+                    let v = lu[i * m + k].abs();
+                    if v > best_abs {
+                        best_abs = v;
+                        best_row = i;
+                    }
+                }
+                if best_abs <= sing_tol || !best_abs.is_finite() {
+                    return Err(DcopfError::SingularMatrix {
+                        context: "SimplexBasis::dense_lu",
+                        pivot_index: k,
+                        pivot_value: best_abs,
+                    });
+                }
+                if best_row != k {
+                    piv.swap(k, best_row);
+                    for j in 0..m {
+                        lu.swap(k * m + j, best_row * m + j);
+                    }
+                }
+                let diag = lu[k * m + k];
+                for i in (k + 1)..m {
+                    let factor = lu[i * m + k] / diag;
+                    lu[i * m + k] = factor;
+                    for j in (k + 1)..m {
+                        lu[i * m + j] -= factor * lu[k * m + j];
+                    }
+                }
+            }
+        } else {
+            self.use_dense = false;
+            ws.triplets.clear();
+            for (b_pos, &col_idx) in basic.iter().enumerate() {
+                let (rows, vals) = cols.col_slices(col_idx);
+                for (&row, &val) in rows.iter().zip(vals.iter()) {
+                    ws.triplets.push(CooTriplet {
+                        row,
+                        col: b_pos,
+                        value: val,
+                    });
+                }
+            }
+            ws.b_csc
+                .assemble_from_triplets_into(m, m, &ws.triplets, &mut ws.lu_ws)?;
+            if self
+                .lu
+                .factorize_into(&ws.b_csc, 0.1, &mut ws.lu_ws)
+                .is_err()
+            {
+                self.lu.factorize_into(&ws.b_csc, 1.0, &mut ws.lu_ws)?;
             }
         }
-        let b_csc = CscMatrix::from_triplets(m, m, triplets)?;
-        self.lu = match SparseLu::factorize(&b_csc, 0.1) {
-            Ok(f) => f,
-            Err(_) => SparseLu::factorize(&b_csc, 1.0)?,
-        };
         self.eta_piv_row.clear();
         self.eta_piv_val.clear();
         self.eta_ptr.clear();
@@ -671,7 +783,29 @@ impl SimplexBasis {
 
     /// Zero-allocation Forward transformation (FTRAN): solves $B d = a$ into `out`.
     fn ftran_into(&self, rhs: &[f64], lu_work: &mut [f64], out: &mut [f64]) -> Result<()> {
-        self.lu.solve_into(rhs, lu_work, out)?;
+        if self.use_dense {
+            let m = self.dense_m;
+            let lu = &self.dense_lu;
+            let piv = &self.dense_piv;
+            for i in 0..m {
+                let mut s = rhs[piv[i]];
+                let row = i * m;
+                for (k, &yk) in lu_work.iter().enumerate().take(i) {
+                    s -= lu[row + k] * yk;
+                }
+                lu_work[i] = s;
+            }
+            for i in (0..m).rev() {
+                let mut s = lu_work[i];
+                let row = i * m;
+                for (k, &xk) in out.iter().enumerate().take(m).skip(i + 1) {
+                    s -= lu[row + k] * xk;
+                }
+                out[i] = s / lu[row + i];
+            }
+        } else {
+            self.lu.solve_into(rhs, lu_work, out)?;
+        }
         for t in 0..self.eta_piv_row.len() {
             let piv_row = self.eta_piv_row[t];
             let vp = out[piv_row];
@@ -704,7 +838,32 @@ impl SimplexBasis {
             let sub = sparse_col_dot(&self.eta_row[s..e], &self.eta_val[s..e], tmp);
             tmp[piv_row] = (tmp[piv_row] - sub) / self.eta_piv_val[t];
         }
-        self.lu.solve_transpose_into(tmp, lu_work, out)
+        if self.use_dense {
+            let m = self.dense_m;
+            let lu = &self.dense_lu;
+            let piv = &self.dense_piv;
+            // B^T = U^T L^T P => solve U^T w = tmp, L^T z = w, out = P^T z.
+            for i in 0..m {
+                let mut s = tmp[i];
+                for (k, &wk) in lu_work.iter().enumerate().take(i) {
+                    s -= lu[k * m + i] * wk;
+                }
+                lu_work[i] = s / lu[i * m + i];
+            }
+            for i in (0..m).rev() {
+                let mut s = lu_work[i];
+                for (k, &zk) in lu_work.iter().enumerate().take(m).skip(i + 1) {
+                    s -= lu[k * m + i] * zk;
+                }
+                lu_work[i] = s;
+            }
+            for i in 0..m {
+                out[piv[i]] = lu_work[i];
+            }
+            Ok(())
+        } else {
+            self.lu.solve_transpose_into(tmp, lu_work, out)
+        }
     }
 
     fn push_eta(&mut self, piv_row: usize, d: &[f64]) {
@@ -729,6 +888,65 @@ enum VarState {
     Fixed,
 }
 
+/// Persistent per-thread scratch arena for repeated Revised Simplex solves
+/// (eliminates heap allocations across 8,760-hour SC-DCOPF loops and lazy cut rounds).
+pub(crate) struct SimplexScratch {
+    triplets: Vec<CooTriplet>,
+    rhs: Vec<f64>,
+    slack_for_row: Vec<Option<(usize, f64)>>,
+    cols: FlatSimplexCols,
+    bounds: Vec<VarBound>,
+    c_phase2: Vec<f64>,
+    c_phase1: Vec<f64>,
+    state: Vec<VarState>,
+    x: Vec<f64>,
+    res: Vec<f64>,
+    basic: Vec<usize>,
+    is_artificial: Vec<bool>,
+    devex_weights: Vec<f64>,
+    aty: Vec<NeumaierSum>,
+    rc_buf: Vec<f64>,
+    ws: SimplexWork,
+    basis: SimplexBasis,
+}
+
+impl SimplexScratch {
+    pub(crate) fn new(est_m: usize, est_n: usize) -> Self {
+        let m = est_m.max(4);
+        let n = est_n.max(8);
+        Self {
+            triplets: Vec::with_capacity(m * 4),
+            rhs: Vec::with_capacity(m),
+            slack_for_row: Vec::with_capacity(m),
+            cols: FlatSimplexCols::with_capacity(n + m * 2, m * 6),
+            bounds: Vec::with_capacity(n + m * 2),
+            c_phase2: Vec::with_capacity(n + m * 2),
+            c_phase1: Vec::with_capacity(n + m * 2),
+            state: Vec::with_capacity(n + m * 2),
+            x: Vec::with_capacity(n + m * 2),
+            res: Vec::with_capacity(m),
+            basic: Vec::with_capacity(m),
+            is_artificial: Vec::with_capacity(n + m * 2),
+            devex_weights: Vec::with_capacity(n + m * 2),
+            aty: Vec::with_capacity(n),
+            rc_buf: Vec::with_capacity(n),
+            ws: SimplexWork::new(m),
+            basis: SimplexBasis::with_capacity(m),
+        }
+    }
+}
+
+/// Compact primal-dual outcome written into caller-owned buffers (zero heap allocation).
+pub(crate) struct CompactLpOutcome {
+    pub status: LpStatus,
+    pub objective_value: f64,
+    pub residuals: LpResiduals,
+    pub iterations: usize,
+}
+
+/// Internal return bundle from [`RevisedSimplexSolver::solve_core`].
+type SimplexCoreResult = (CompactLpOutcome, Option<Vec<f64>>, Option<Vec<BasisStatus>>);
+
 /// Two-phase bounded-variable Revised Simplex LP solver.
 #[derive(Debug, Clone, Default)]
 pub struct RevisedSimplexSolver {
@@ -746,23 +964,87 @@ impl RevisedSimplexSolver {
 
     /// Solves `problem` via two-phase bounded-variable Revised Simplex.
     pub fn solve(&self, problem: &LpProblem) -> Result<LpSolution> {
+        let mut scratch = SimplexScratch::new(problem.num_constraints(), problem.num_vars());
+        self.solve_with_scratch(problem, &mut scratch)
+    }
+
+    /// Zero-allocation two-phase Revised Simplex solve writing primal `x` and constraint `duals`
+    /// straight into caller-owned buffers (no `Vec` allocations for `x`, `duals`, `reduced_costs`,
+    /// or `basis_status`).
+    pub(crate) fn solve_compact_into(
+        &self,
+        problem: &LpProblem,
+        sc: &mut SimplexScratch,
+        out_x: &mut Vec<f64>,
+        out_duals: &mut Vec<f64>,
+    ) -> Result<CompactLpOutcome> {
+        let (outcome, _, _) = self.solve_core(problem, sc, out_x, out_duals, false)?;
+        Ok(outcome)
+    }
+
+    /// Zero-churn two-phase Revised Simplex solve reusing caller-provided [`SimplexScratch`].
+    pub(crate) fn solve_with_scratch(
+        &self,
+        problem: &LpProblem,
+        sc: &mut SimplexScratch,
+    ) -> Result<LpSolution> {
+        let mut x_struct = Vec::with_capacity(problem.num_vars());
+        let mut duals = Vec::with_capacity(problem.num_constraints());
+        let (outcome, rc_opt, basis_opt) =
+            self.solve_core(problem, sc, &mut x_struct, &mut duals, true)?;
+        let n = problem.num_vars();
+        Ok(LpSolution {
+            status: outcome.status,
+            method_used: LpMethod::RevisedSimplex,
+            x: x_struct,
+            objective_value: outcome.objective_value,
+            duals,
+            reduced_costs: rc_opt.unwrap_or_else(|| vec![0.0; n]),
+            basis_status: basis_opt.unwrap_or_else(|| vec![BasisStatus::AtLower; n]),
+            residuals: outcome.residuals,
+            iterations: outcome.iterations,
+        })
+    }
+
+    fn solve_core(
+        &self,
+        problem: &LpProblem,
+        sc: &mut SimplexScratch,
+        out_x: &mut Vec<f64>,
+        out_duals: &mut Vec<f64>,
+        want_full: bool,
+    ) -> Result<SimplexCoreResult> {
         problem.validate()?;
         let n = problem.num_vars();
         let m = problem.num_constraints();
         if m == 0 {
-            return Ok(solve_unconstrained(problem, LpMethod::RevisedSimplex));
+            let sol = solve_unconstrained(problem, LpMethod::RevisedSimplex);
+            out_x.clear();
+            out_x.extend_from_slice(&sol.x);
+            out_duals.clear();
+            let outcome = CompactLpOutcome {
+                status: sol.status,
+                objective_value: sol.objective_value,
+                residuals: sol.residuals,
+                iterations: sol.iterations,
+            };
+            if want_full {
+                return Ok((outcome, Some(sol.reduced_costs), Some(sol.basis_status)));
+            }
+            return Ok((outcome, None, None));
         }
 
         // Build sparse column-wise equality system A_ext * x_ext = b (summing duplicate terms per row).
-        let mut triplets = Vec::with_capacity(m * 4);
-        let mut rhs = Vec::with_capacity(m);
-        let mut slack_for_row: Vec<Option<(usize, f64)>> = vec![None; m];
+        sc.triplets.clear();
+        sc.rhs.clear();
+        sc.slack_for_row.clear();
+        sc.slack_for_row.resize(m, None);
         let mut n_ext = n;
 
         for (i, row) in problem.constraints.iter().enumerate() {
-            rhs.push(row.rhs);
+            sc.rhs.push(row.rhs);
             for &(col, val) in &row.terms {
-                triplets.push(CooTriplet {
+                sc.triplets.push(CooTriplet {
                     row: i,
                     col,
                     value: val,
@@ -773,8 +1055,8 @@ impl RevisedSimplexSolver {
                 Sense::Le => {
                     let s_col = n_ext;
                     n_ext += 1;
-                    slack_for_row[i] = Some((s_col, 1.0));
-                    triplets.push(CooTriplet {
+                    sc.slack_for_row[i] = Some((s_col, 1.0));
+                    sc.triplets.push(CooTriplet {
                         row: i,
                         col: s_col,
                         value: 1.0,
@@ -783,8 +1065,8 @@ impl RevisedSimplexSolver {
                 Sense::Ge => {
                     let s_col = n_ext;
                     n_ext += 1;
-                    slack_for_row[i] = Some((s_col, -1.0));
-                    triplets.push(CooTriplet {
+                    sc.slack_for_row[i] = Some((s_col, -1.0));
+                    sc.triplets.push(CooTriplet {
                         row: i,
                         col: s_col,
                         value: -1.0,
@@ -793,164 +1075,202 @@ impl RevisedSimplexSolver {
             }
         }
 
-        let a_csc_base = CscMatrix::from_triplets(m, n_ext, &triplets)?;
-        let mut cols = FlatSimplexCols::from_csc(a_csc_base, m);
+        sc.ws.prepare(m);
+        sc.cols
+            .assemble_from_triplets(m, n_ext, &sc.triplets, &mut sc.ws.lu_ws)?;
 
-        let mut bounds: Vec<VarBound> = Vec::with_capacity(n_ext + m);
-        bounds.extend_from_slice(&problem.bounds);
-        bounds.resize(n_ext, VarBound::non_negative());
+        sc.bounds.clear();
+        sc.bounds.extend_from_slice(&problem.bounds);
+        sc.bounds.resize(n_ext, VarBound::non_negative());
 
-        let mut c_phase2: Vec<f64> = Vec::with_capacity(n_ext + m);
-        c_phase2.extend_from_slice(&problem.objective);
-        c_phase2.resize(n_ext, 0.0);
+        sc.c_phase2.clear();
+        sc.c_phase2.extend_from_slice(&problem.objective);
+        sc.c_phase2.resize(n_ext, 0.0);
 
         // Initialize all structural & slack variables at safe nonbasic values.
-        let mut state: Vec<VarState> = Vec::with_capacity(n_ext + m);
-        let mut x: Vec<f64> = Vec::with_capacity(n_ext + m);
-        for b in &bounds {
+        sc.state.clear();
+        sc.x.clear();
+        for b in &sc.bounds {
             if b.lower.is_finite() && b.upper.is_finite() && b.lower == b.upper {
-                state.push(VarState::Fixed);
-                x.push(b.lower);
+                sc.state.push(VarState::Fixed);
+                sc.x.push(b.lower);
             } else if b.lower.is_finite() {
-                state.push(VarState::AtLower);
-                x.push(b.lower);
+                sc.state.push(VarState::AtLower);
+                sc.x.push(b.lower);
             } else if b.upper.is_finite() {
-                state.push(VarState::AtUpper);
-                x.push(b.upper);
+                sc.state.push(VarState::AtUpper);
+                sc.x.push(b.upper);
             } else {
-                state.push(VarState::FreeNonBasic);
-                x.push(0.0);
+                sc.state.push(VarState::FreeNonBasic);
+                sc.x.push(0.0);
             }
         }
 
         // Compute initial residual r = b - A_struct * x_init.
-        let mut res = rhs.clone();
-        for (j, &xj) in x.iter().enumerate().take(n) {
+        sc.res.clear();
+        sc.res.extend_from_slice(&sc.rhs);
+        for (j, &xj) in sc.x.iter().enumerate().take(n) {
             if xj != 0.0 {
-                let (rows_j, vals_j) = cols.col_slices(j);
+                let (rows_j, vals_j) = sc.cols.col_slices(j);
                 for (&r, &v) in rows_j.iter().zip(vals_j.iter()) {
-                    res[r] -= v * xj;
+                    sc.res[r] -= v * xj;
                 }
             }
         }
 
         // Construct initial signed-identity basis using feasible slacks or artificial variables.
-        let mut basic = vec![0usize; m];
-        let mut is_artificial: Vec<bool> = vec![false; n_ext];
+        sc.basic.clear();
+        sc.basic.resize(m, 0);
+        sc.is_artificial.clear();
+        sc.is_artificial.resize(n_ext, false);
         let mut num_artificials = 0usize;
 
         for i in 0..m {
             let mut assigned = false;
-            if let Some((s_col, sign)) = slack_for_row[i] {
-                let s_val = res[i] * sign;
+            if let Some((s_col, sign)) = sc.slack_for_row[i] {
+                let s_val = sc.res[i] * sign;
                 if s_val >= -self.config.primal_tol {
-                    basic[i] = s_col;
-                    state[s_col] = VarState::Basic(i);
-                    x[s_col] = s_val.max(0.0);
+                    sc.basic[i] = s_col;
+                    sc.state[s_col] = VarState::Basic(i);
+                    sc.x[s_col] = s_val.max(0.0);
                     assigned = true;
                 }
             }
             if !assigned {
-                let sign = if res[i] >= 0.0 { 1.0 } else { -1.0 };
-                let a_col = cols.push_unit_col(i, sign);
-                bounds.push(VarBound::non_negative());
-                c_phase2.push(0.0);
-                state.push(VarState::Basic(i));
-                x.push(res[i].abs());
-                is_artificial.push(true);
-                basic[i] = a_col;
+                let sign = if sc.res[i] >= 0.0 { 1.0 } else { -1.0 };
+                let a_col = sc.cols.push_unit_col(i, sign);
+                sc.bounds.push(VarBound::non_negative());
+                sc.c_phase2.push(0.0);
+                sc.state.push(VarState::Basic(i));
+                sc.x.push(sc.res[i].abs());
+                sc.is_artificial.push(true);
+                sc.basic[i] = a_col;
                 num_artificials += 1;
             }
         }
 
-        let n_total = cols.num_cols();
+        let n_total = sc.cols.num_cols();
         let mut total_iters = 0usize;
-        let b_norm = rhs.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-        let mut ws = SimplexWork::new(m);
+        let b_norm = sc.rhs.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
 
         // Phase I: minimize sum of artificial variables if any were added.
         if num_artificials > 0 {
-            let c_phase1: Vec<f64> = is_artificial
-                .iter()
-                .map(|&is_art| if is_art { 1.0 } else { 0.0 })
-                .collect();
+            sc.c_phase1.clear();
+            sc.c_phase1
+                .extend(sc.is_artificial.iter().map(|&a| if a { 1.0 } else { 0.0 }));
             let phase1_status = self.run_simplex_loop(
                 m,
-                &cols,
-                &rhs,
-                &c_phase1,
-                &bounds,
-                &mut basic,
-                &mut state,
-                &mut x,
+                &sc.cols,
+                &sc.rhs,
+                &sc.c_phase1,
+                &sc.bounds,
+                &mut sc.basic,
+                &mut sc.state,
+                &mut sc.x,
                 &mut total_iters,
                 false,
-                &is_artificial,
-                &mut ws,
+                &sc.is_artificial,
+                &mut sc.devex_weights,
+                &mut sc.basis,
+                &mut sc.ws,
             )?;
 
             if phase1_status != LpStatus::Optimal {
-                return Ok(self.build_non_optimal(problem, phase1_status, total_iters));
+                out_x.clear();
+                out_x.resize(n, 0.0);
+                out_duals.clear();
+                out_duals.resize(m, 0.0);
+                return Ok((
+                    CompactLpOutcome {
+                        status: phase1_status,
+                        objective_value: if phase1_status == LpStatus::Unbounded {
+                            f64::NEG_INFINITY
+                        } else {
+                            f64::NAN
+                        },
+                        residuals: LpResiduals {
+                            primal_residual: f64::INFINITY,
+                            bound_residual: f64::INFINITY,
+                            dual_residual: f64::INFINITY,
+                            relative_gap: f64::INFINITY,
+                        },
+                        iterations: total_iters,
+                    },
+                    if want_full { Some(vec![0.0; n]) } else { None },
+                    if want_full {
+                        Some(vec![BasisStatus::AtLower; n])
+                    } else {
+                        None
+                    },
+                ));
             }
 
             let mut art_sum = NeumaierSum::new();
             for j in 0..n_total {
-                if is_artificial[j] {
-                    art_sum.add(x[j].max(0.0));
+                if sc.is_artificial[j] {
+                    art_sum.add(sc.x[j].max(0.0));
                 }
             }
             let infeas = art_sum.total();
             if infeas > self.config.primal_tol.max(1e-8) * (1.0 + b_norm) {
-                return Ok(LpSolution {
-                    status: LpStatus::Infeasible,
-                    method_used: LpMethod::RevisedSimplex,
-                    x: x[..n].to_vec(),
-                    objective_value: f64::NAN,
-                    duals: vec![0.0; m],
-                    reduced_costs: vec![0.0; n],
-                    basis_status: Self::extract_basis_status(&state[..n]),
-                    residuals: LpResiduals {
-                        primal_residual: infeas,
-                        bound_residual: 0.0,
-                        dual_residual: 0.0,
-                        relative_gap: f64::INFINITY,
+                out_x.clear();
+                out_x.extend_from_slice(&sc.x[..n]);
+                out_duals.clear();
+                out_duals.resize(m, 0.0);
+                return Ok((
+                    CompactLpOutcome {
+                        status: LpStatus::Infeasible,
+                        objective_value: f64::NAN,
+                        residuals: LpResiduals {
+                            primal_residual: infeas,
+                            bound_residual: 0.0,
+                            dual_residual: 0.0,
+                            relative_gap: f64::INFINITY,
+                        },
+                        iterations: total_iters,
                     },
-                    iterations: total_iters,
-                });
+                    if want_full { Some(vec![0.0; n]) } else { None },
+                    if want_full {
+                        Some(Self::extract_basis_status(&sc.state[..n]))
+                    } else {
+                        None
+                    },
+                ));
             }
 
             // Lock nonbasic artificials at 0, and drive zero-valued basic artificials out of basis.
             for j in 0..n_total {
-                if is_artificial[j] && !matches!(state[j], VarState::Basic(_)) {
-                    state[j] = VarState::Fixed;
-                    x[j] = 0.0;
-                    bounds[j] = VarBound::fixed(0.0);
+                if sc.is_artificial[j] && !matches!(sc.state[j], VarState::Basic(_)) {
+                    sc.state[j] = VarState::Fixed;
+                    sc.x[j] = 0.0;
+                    sc.bounds[j] = VarBound::fixed(0.0);
                 }
             }
 
-            let mut basis = SimplexBasis::factorize(m, &cols, &basic, &mut ws.triplets)?;
+            sc.basis
+                .refactorize_in_place(m, &sc.cols, &sc.basic, &mut sc.ws)?;
             for p in 0..m {
-                let b_col = basic[p];
-                if !is_artificial[b_col] {
+                let b_col = sc.basic[p];
+                if !sc.is_artificial[b_col] {
                     continue;
                 }
-                ws.ep_buf.fill(0.0);
-                ws.ep_buf[p] = 1.0;
-                basis.btran_into(
-                    &ws.ep_buf,
-                    &mut ws.btran_tmp,
-                    &mut ws.lu_work,
-                    &mut ws.row_p,
+                sc.ws.ep_buf.fill(0.0);
+                sc.ws.ep_buf[p] = 1.0;
+                sc.basis.btran_into(
+                    &sc.ws.ep_buf,
+                    &mut sc.ws.btran_tmp,
+                    &mut sc.ws.lu_work,
+                    &mut sc.ws.row_p,
                 )?;
 
                 let mut best_q = None;
                 let mut best_piv = 1e-8;
-                for (q, st_q) in state.iter().enumerate().take(n_ext) {
+                for (q, st_q) in sc.state.iter().enumerate().take(n_ext) {
                     if matches!(st_q, VarState::Basic(_) | VarState::Fixed) {
                         continue;
                     }
-                    let (rows_q, vals_q) = cols.col_slices(q);
-                    let dot = sparse_col_dot(rows_q, vals_q, &ws.row_p);
+                    let (rows_q, vals_q) = sc.cols.col_slices(q);
+                    let dot = sparse_col_dot(rows_q, vals_q, &sc.ws.row_p);
                     if dot.abs() > best_piv {
                         best_piv = dot.abs();
                         best_q = Some(q);
@@ -958,16 +1278,17 @@ impl RevisedSimplexSolver {
                 }
 
                 if let Some(q) = best_q {
-                    let old_art = basic[p];
-                    basic[p] = q;
-                    state[q] = VarState::Basic(p);
-                    state[old_art] = VarState::Fixed;
-                    x[old_art] = 0.0;
-                    bounds[old_art] = VarBound::fixed(0.0);
-                    basis.refactorize_in_place(m, &cols, &basic, &mut ws.triplets)?;
+                    let old_art = sc.basic[p];
+                    sc.basic[p] = q;
+                    sc.state[q] = VarState::Basic(p);
+                    sc.state[old_art] = VarState::Fixed;
+                    sc.x[old_art] = 0.0;
+                    sc.bounds[old_art] = VarBound::fixed(0.0);
+                    sc.basis
+                        .refactorize_in_place(m, &sc.cols, &sc.basic, &mut sc.ws)?;
                 } else {
-                    bounds[b_col] = VarBound::fixed(0.0);
-                    x[b_col] = 0.0;
+                    sc.bounds[b_col] = VarBound::fixed(0.0);
+                    sc.x[b_col] = 0.0;
                 }
             }
         }
@@ -975,52 +1296,82 @@ impl RevisedSimplexSolver {
         // Phase II: optimize original objective with artificials excluded from entering.
         let phase2_status = self.run_simplex_loop(
             m,
-            &cols,
-            &rhs,
-            &c_phase2,
-            &bounds,
-            &mut basic,
-            &mut state,
-            &mut x,
+            &sc.cols,
+            &sc.rhs,
+            &sc.c_phase2,
+            &sc.bounds,
+            &mut sc.basic,
+            &mut sc.state,
+            &mut sc.x,
             &mut total_iters,
             true,
-            &is_artificial,
-            &mut ws,
+            &sc.is_artificial,
+            &mut sc.devex_weights,
+            &mut sc.basis,
+            &mut sc.ws,
         )?;
 
         if phase2_status != LpStatus::Optimal {
-            return Ok(self.build_non_optimal(problem, phase2_status, total_iters));
+            out_x.clear();
+            out_x.resize(n, 0.0);
+            out_duals.clear();
+            out_duals.resize(m, 0.0);
+            return Ok((
+                CompactLpOutcome {
+                    status: phase2_status,
+                    objective_value: if phase2_status == LpStatus::Unbounded {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::NAN
+                    },
+                    residuals: LpResiduals {
+                        primal_residual: f64::INFINITY,
+                        bound_residual: f64::INFINITY,
+                        dual_residual: f64::INFINITY,
+                        relative_gap: f64::INFINITY,
+                    },
+                    iterations: total_iters,
+                },
+                if want_full { Some(vec![0.0; n]) } else { None },
+                if want_full {
+                    Some(vec![BasisStatus::AtLower; n])
+                } else {
+                    None
+                },
+            ));
         }
 
         // Fresh exact refactorization for final primal and dual recovery.
-        let final_basis = SimplexBasis::factorize(m, &cols, &basic, &mut ws.triplets)?;
+        sc.basis
+            .refactorize_in_place(m, &sc.cols, &sc.basic, &mut sc.ws)?;
         Self::recompute_basic_primal(
-            m,
-            &cols,
-            &rhs,
-            &basic,
-            &state,
-            &mut x,
-            &final_basis,
-            &mut ws,
+            m, &sc.cols, &sc.rhs, &sc.basic, &sc.state, &mut sc.x, &sc.basis, &mut sc.ws,
         )?;
 
         for i in 0..m {
-            ws.c_b[i] = c_phase2[basic[i]];
+            sc.ws.c_b[i] = sc.c_phase2[sc.basic[i]];
         }
-        final_basis.btran_into(&ws.c_b, &mut ws.btran_tmp, &mut ws.lu_work, &mut ws.pi)?;
-        let duals = ws.pi.clone();
-        let x_struct = x[..n].to_vec();
-        let (obj, reduced_costs, residuals) = evaluate_kkt(problem, &x_struct, &duals);
+        sc.basis.btran_into(
+            &sc.ws.c_b,
+            &mut sc.ws.btran_tmp,
+            &mut sc.ws.lu_work,
+            &mut sc.ws.pi,
+        )?;
+        out_duals.clear();
+        out_duals.extend_from_slice(&sc.ws.pi[..m]);
+        out_x.clear();
+        out_x.extend_from_slice(&sc.x[..n]);
+        let (obj, residuals) =
+            evaluate_kkt_into(problem, out_x, out_duals, &mut sc.aty, &mut sc.rc_buf);
         let c_norm = problem
             .objective
             .iter()
             .map(|v| v.abs())
             .fold(0.0f64, f64::max);
         let all_finite = obj.is_finite()
-            && x_struct.iter().all(|v| v.is_finite())
-            && duals.iter().all(|v| v.is_finite());
-        let x_norm = x_struct.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            && out_x.iter().all(|v| v.is_finite())
+            && out_duals.iter().all(|v| v.is_finite());
+        let x_norm = out_x.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
         let p_limit = self.config.primal_tol * 100.0 * (1.0 + b_norm);
         let b_limit = self.config.primal_tol * 100.0 * (1.0 + x_norm);
         let d_limit = self.config.dual_tol * 100.0 * (1.0 + c_norm);
@@ -1034,17 +1385,24 @@ impl RevisedSimplexSolver {
             LpStatus::NumericalFailure
         };
 
-        Ok(LpSolution {
-            status: final_status,
-            method_used: LpMethod::RevisedSimplex,
-            x: x_struct,
-            objective_value: obj,
-            duals,
-            reduced_costs,
-            basis_status: Self::extract_basis_status(&state[..n]),
-            residuals,
-            iterations: total_iters,
-        })
+        Ok((
+            CompactLpOutcome {
+                status: final_status,
+                objective_value: obj,
+                residuals,
+                iterations: total_iters,
+            },
+            if want_full {
+                Some(sc.rc_buf.clone())
+            } else {
+                None
+            },
+            if want_full {
+                Some(Self::extract_basis_status(&sc.state[..n]))
+            } else {
+                None
+            },
+        ))
     }
 
     fn extract_basis_status(states: &[VarState]) -> Vec<BasisStatus> {
@@ -1058,31 +1416,6 @@ impl RevisedSimplexSolver {
                 VarState::FreeNonBasic => BasisStatus::SuperBasic,
             })
             .collect()
-    }
-
-    fn build_non_optimal(&self, problem: &LpProblem, status: LpStatus, iters: usize) -> LpSolution {
-        let n = problem.num_vars();
-        let m = problem.num_constraints();
-        LpSolution {
-            status,
-            method_used: LpMethod::RevisedSimplex,
-            x: vec![0.0; n],
-            objective_value: if status == LpStatus::Unbounded {
-                f64::NEG_INFINITY
-            } else {
-                f64::NAN
-            },
-            duals: vec![0.0; m],
-            reduced_costs: vec![0.0; n],
-            basis_status: vec![BasisStatus::AtLower; n],
-            residuals: LpResiduals {
-                primal_residual: f64::INFINITY,
-                bound_residual: f64::INFINITY,
-                dual_residual: f64::INFINITY,
-                relative_gap: f64::INFINITY,
-            },
-            iterations: iters,
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1129,13 +1462,16 @@ impl RevisedSimplexSolver {
         total_iters: &mut usize,
         skip_artificials: bool,
         is_artificial: &[bool],
+        devex_weights: &mut Vec<f64>,
+        basis: &mut SimplexBasis,
         ws: &mut SimplexWork,
     ) -> Result<LpStatus> {
         let n_tot = cols.num_cols();
-        let mut basis = SimplexBasis::factorize(m, cols, basic, &mut ws.triplets)?;
-        Self::recompute_basic_primal(m, cols, rhs, basic, state, x, &basis, ws)?;
+        basis.refactorize_in_place(m, cols, basic, ws)?;
+        Self::recompute_basic_primal(m, cols, rhs, basic, state, x, basis, ws)?;
 
-        let mut devex_weights = vec![1.0f64; n_tot];
+        devex_weights.clear();
+        devex_weights.resize(n_tot, 1.0f64);
         let mut consecutive_degenerate = 0usize;
 
         loop {
@@ -1197,8 +1533,8 @@ impl RevisedSimplexSolver {
 
             let Some((q, dir, _)) = entering else {
                 if basis.num_etas() > 0 {
-                    basis.refactorize_in_place(m, cols, basic, &mut ws.triplets)?;
-                    Self::recompute_basic_primal(m, cols, rhs, basic, state, x, &basis, ws)?;
+                    basis.refactorize_in_place(m, cols, basic, ws)?;
+                    Self::recompute_basic_primal(m, cols, rhs, basic, state, x, basis, ws)?;
                     continue;
                 }
                 return Ok(LpStatus::Optimal);
@@ -1255,8 +1591,8 @@ impl RevisedSimplexSolver {
 
             if !alpha_max.is_finite() {
                 if basis.num_etas() > 0 {
-                    basis.refactorize_in_place(m, cols, basic, &mut ws.triplets)?;
-                    Self::recompute_basic_primal(m, cols, rhs, basic, state, x, &basis, ws)?;
+                    basis.refactorize_in_place(m, cols, basic, ws)?;
+                    Self::recompute_basic_primal(m, cols, rhs, basic, state, x, basis, ws)?;
                     continue;
                 }
                 return Ok(LpStatus::Unbounded);
@@ -1341,8 +1677,8 @@ impl RevisedSimplexSolver {
             let d_max = ws.d.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
             if piv_mag < 1e-7 * d_max && basis.num_etas() > 0 {
                 // Refactorize and restart pricing/ratio-test cleanly rather than using stale step/pivot.
-                basis.refactorize_in_place(m, cols, basic, &mut ws.triplets)?;
-                Self::recompute_basic_primal(m, cols, rhs, basic, state, x, &basis, ws)?;
+                basis.refactorize_in_place(m, cols, basic, ws)?;
+                Self::recompute_basic_primal(m, cols, rhs, basic, state, x, basis, ws)?;
                 continue;
             }
 
@@ -1415,8 +1751,8 @@ impl RevisedSimplexSolver {
             *total_iters += 1;
 
             if basis.num_etas() + 1 >= self.config.refactor_interval {
-                basis.refactorize_in_place(m, cols, basic, &mut ws.triplets)?;
-                Self::recompute_basic_primal(m, cols, rhs, basic, state, x, &basis, ws)?;
+                basis.refactorize_in_place(m, cols, basic, ws)?;
+                Self::recompute_basic_primal(m, cols, rhs, basic, state, x, basis, ws)?;
             } else {
                 basis.push_eta(p, &ws.d);
             }
@@ -1827,6 +2163,9 @@ impl InteriorPointSolver {
         } else {
             Vec::new()
         };
+        let mut aug_csc = CscMatrix::with_capacities(m + n_free, m_mat.nnz() * 2 + n_free * 8);
+        let mut aug_lu_obj = SparseLu::with_capacity(m + n_free);
+        let mut aug_lu_ws = SparseLuWorkspace::with_capacity(m + n_free);
 
         let target_p = (self.config.primal_tol * 0.1).max(1e-12);
         let target_d = (self.config.dual_tol * 0.1).max(1e-12);
@@ -1956,7 +2295,7 @@ impl InteriorPointSolver {
                 &mut touched,
                 &mut m_mat,
             );
-            let mut aug_lu: Option<(CscMatrix, SparseLu)> = None;
+            let mut use_aug_lu = false;
             let mut factored = false;
 
             if n_free == 0 {
@@ -2024,14 +2363,19 @@ impl InteriorPointSolver {
                             value: -reg_p,
                         });
                     }
-                    if let Ok(aug_csc) = CscMatrix::from_triplets(dim_aug, dim_aug, &aug_trips) {
-                        if let Ok(lu) = SparseLu::factorize(&aug_csc, 0.1)
-                            .or_else(|_| SparseLu::factorize(&aug_csc, 1.0))
-                        {
-                            aug_lu = Some((aug_csc, lu));
-                            factored = true;
-                            break;
-                        }
+                    if aug_csc
+                        .assemble_from_triplets_into(dim_aug, dim_aug, &aug_trips, &mut aug_lu_ws)
+                        .is_ok()
+                        && (aug_lu_obj
+                            .factorize_into(&aug_csc, 0.1, &mut aug_lu_ws)
+                            .is_ok()
+                            || aug_lu_obj
+                                .factorize_into(&aug_csc, 1.0, &mut aug_lu_ws)
+                                .is_ok())
+                    {
+                        use_aug_lu = true;
+                        factored = true;
+                        break;
                     }
                     reg_d = (reg_d * 100.0).max(1e-10);
                     assemble_normal_equations_into(
@@ -2077,7 +2421,7 @@ impl InteriorPointSolver {
                 }
                 a_csr.matvec_into(&sc.theta_rd, &mut sc.a_theta_rd)?;
 
-                if let Some((ref aug_csc, ref lu)) = aug_lu {
+                if use_aug_lu {
                     let dim_aug = m + n_free;
                     for (dst, (&rp_i, &at_i)) in sc.rhs_aug[..m]
                         .iter_mut()
@@ -2088,7 +2432,7 @@ impl InteriorPointSolver {
                     for (f_idx, &orig_j) in free_cols.iter().enumerate() {
                         sc.rhs_aug[m + f_idx] = r_d[orig_j];
                     }
-                    lu.solve_into(&sc.rhs_aug, &mut sc.lu_work, &mut sc.sol_aug)?;
+                    aug_lu_obj.solve_into(&sc.rhs_aug, &mut sc.lu_work, &mut sc.sol_aug)?;
                     aug_csc.matvec_into(&sc.sol_aug, &mut sc.ax_aug)?;
                     let mut res_inf = 0.0f64;
                     for k in 0..dim_aug {
@@ -2096,7 +2440,7 @@ impl InteriorPointSolver {
                         res_inf = res_inf.max(sc.res_aug[k].abs());
                     }
                     if res_inf > 0.0
-                        && lu
+                        && aug_lu_obj
                             .solve_into(&sc.res_aug, &mut sc.lu_work, &mut sc.d_sol_aug)
                             .is_ok()
                     {
@@ -2419,15 +2763,73 @@ impl InteriorPointSolver {
     }
 }
 
-/// Dispatches `problem` to Revised Simplex or Interior-Point according to `config.method`.
-pub fn solve_lp(problem: &LpProblem, config: &LpConfig) -> Result<LpSolution> {
+/// Zero-allocation compact LP dispatch reusing `scratch`, `out_x`, and `out_duals` on
+/// the Revised Simplex fast path.
+pub(crate) fn solve_lp_compact_into(
+    problem: &LpProblem,
+    config: &LpConfig,
+    scratch: &mut SimplexScratch,
+    out_x: &mut Vec<f64>,
+    out_duals: &mut Vec<f64>,
+) -> Result<CompactLpOutcome> {
+    match config.method {
+        LpMethod::RevisedSimplex => RevisedSimplexSolver::new(*config)
+            .solve_compact_into(problem, scratch, out_x, out_duals),
+        LpMethod::InteriorPoint => {
+            let sol = InteriorPointSolver::new(*config).solve(problem)?;
+            out_x.clear();
+            out_x.extend_from_slice(&sol.x);
+            out_duals.clear();
+            out_duals.extend_from_slice(&sol.duals);
+            Ok(CompactLpOutcome {
+                status: sol.status,
+                objective_value: sol.objective_value,
+                residuals: sol.residuals,
+                iterations: sol.iterations,
+            })
+        }
+        LpMethod::Auto => {
+            if problem.num_vars() <= 250 && problem.num_constraints() <= 500 {
+                let outcome = RevisedSimplexSolver::new(*config)
+                    .solve_compact_into(problem, scratch, out_x, out_duals)?;
+                if outcome.status == LpStatus::Optimal
+                    || outcome.status == LpStatus::Infeasible
+                    || outcome.status == LpStatus::Unbounded
+                {
+                    return Ok(outcome);
+                }
+            }
+            let sol = InteriorPointSolver::new(*config).solve(problem)?;
+            out_x.clear();
+            out_x.extend_from_slice(&sol.x);
+            out_duals.clear();
+            out_duals.extend_from_slice(&sol.duals);
+            Ok(CompactLpOutcome {
+                status: sol.status,
+                objective_value: sol.objective_value,
+                residuals: sol.residuals,
+                iterations: sol.iterations,
+            })
+        }
+    }
+}
+
+/// Dispatches `problem` to Revised Simplex or Interior-Point reusing `scratch` when Simplex runs.
+pub(crate) fn solve_lp_with_scratch(
+    problem: &LpProblem,
+    config: &LpConfig,
+    scratch: &mut SimplexScratch,
+) -> Result<LpSolution> {
     problem.validate()?;
     match config.method {
-        LpMethod::RevisedSimplex => RevisedSimplexSolver::new(*config).solve(problem),
+        LpMethod::RevisedSimplex => {
+            RevisedSimplexSolver::new(*config).solve_with_scratch(problem, scratch)
+        }
         LpMethod::InteriorPoint => InteriorPointSolver::new(*config).solve(problem),
         LpMethod::Auto => {
             if problem.num_vars() <= 250 && problem.num_constraints() <= 500 {
-                let sol = RevisedSimplexSolver::new(*config).solve(problem)?;
+                let sol =
+                    RevisedSimplexSolver::new(*config).solve_with_scratch(problem, scratch)?;
                 if sol.status == LpStatus::Optimal
                     || sol.status == LpStatus::Infeasible
                     || sol.status == LpStatus::Unbounded
@@ -2440,4 +2842,10 @@ pub fn solve_lp(problem: &LpProblem, config: &LpConfig) -> Result<LpSolution> {
             }
         }
     }
+}
+
+/// Dispatches `problem` to Revised Simplex or Interior-Point according to `config.method`.
+pub fn solve_lp(problem: &LpProblem, config: &LpConfig) -> Result<LpSolution> {
+    let mut scratch = SimplexScratch::new(problem.num_constraints(), problem.num_vars());
+    solve_lp_with_scratch(problem, config, &mut scratch)
 }
