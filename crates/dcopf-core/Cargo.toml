@@ -1,0 +1,10 @@
+[package]
+name = "dcopf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core pure-Rust engine for sparse PTDF/LODF, security-constrained DC-OPF, and exact LMP decomposition"
+
+[dependencies]
