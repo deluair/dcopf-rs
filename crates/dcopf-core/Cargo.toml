@@ -8,3 +8,7 @@ repository.workspace = true
 description = "Core pure-Rust engine for sparse PTDF/LODF, security-constrained DC-OPF, and exact LMP decomposition"
 
 [dependencies]
+
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
