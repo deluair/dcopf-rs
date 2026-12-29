@@ -222,6 +222,77 @@ fn main() -> Result<()> {
 
 ---
 
+## Python, R & Stata Wrappers
+
+Zero-extra-crate wrappers let researchers call the compiled `dcopf` Rust binary (`cargo build --release`) directly from Python, R, or Stata without PyO3, CFFI, Rcpp, or compiled plugins. Each wrapper auto-discovers `dcopf` via `DCOPF_BIN`, `CARGO_TARGET_DIR`, `target/release/dcopf`, or `PATH`, marshals in-memory tables through temporary RFC-4180 CSV files, and parses the structured JSON output back into native arrays, data frames, or estimation returns.
+
+### Python (`wrappers/python/dcopf_py.py`)
+
+Requires only the Python standard library and NumPy (accepts `pandas.DataFrame`, dicts, row lists, 2D NumPy arrays, or CSV paths; returns `numpy.ndarray` matrices and vectors):
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import dcopf_py as dcopf
+
+# Sparse PTDF (41x30) and N-1 LODF (41x41) as float64 NumPy arrays
+p = dcopf.ptdf("ieee30", lodf=True)
+H, L, islanding = p["ptdf_matrix"], p["lodf_matrix"], p["is_islanding"]
+
+# Hourly dispatch + OLS/HC1/HAC/CR1 inference from a CSV or DataFrame
+est = dcopf.estimate("benchmarks/data/parity.csv", threads=4)
+beta = est["price_load_ols"]["coefficients"]       # np.ndarray
+se_hac = est["price_load_ols"]["se_newey_west_hac"] # np.ndarray
+
+# Single-period N-1 SC-DCOPF with full nodal LMP vector
+nodal = dcopf.solve_nodal([1, 2, 3], [0.0, 21.7, 94.2], grid="ieee14", n1=True)
+lmps = nodal["solution"]["nodal_lmps"]             # np.ndarray (14,)
+```
+
+Run the built-in example and doctests:
+
+```bash
+python3 wrappers/python/dcopf_py.py
+PYTHONPATH=wrappers/python python3 -m doctest -v wrappers/python/dcopf_py.py
+```
+
+### R (`wrappers/r/dcopf.R`)
+
+Uses `data.table::fwrite` for fast temporary CSV marshaling (falling back to `utils::write.csv`) and parses JSON natively with zero required CRAN packages (using `jsonlite` when installed, or an embedded pure base-R parser). Returns a tidy `dcopf_result` list with numeric matrices and `data.frame` summaries:
+
+```r
+source("wrappers/r/dcopf.R")
+
+p   <- dcopf_ptdf("ieee30", lodf = TRUE)           # p$ptdf_matrix (41x30), p$lodf_matrix (41x41)
+sol <- dcopf_solve("ieee14", n1 = TRUE)            # sol$summary data.frame
+est <- dcopf("benchmarks/data/parity.csv", threads = 4L)
+est$summary                                        # 1-row dispatch summary data.frame
+est$ols_table                                      # tidy OLS/HC1/HAC/CR1 inference table
+```
+
+### Stata (`wrappers/stata/dcopf.ado`)
+
+Native `eclass` `.ado` command wrapping `dcopf` via `export delimited` + `shell` and an embedded pure-Mata JSON parser (zero external SSC packages). Stores scalars, macros, and matrices (`e(b)`, `e(se_hc1)`, `e(se_hac)`, `e(se_cr1)`, `e(ptdf)`, `e(lodf)`, `e(nodal_lmps)`) in both `e()` and `r()`:
+
+```stata
+adopath + "wrappers/stata"
+
+* Dispatch & OLS/HAC/CR1 econometrics from data in memory (or via input("..."))
+import delimited "benchmarks/data/parity.csv", clear
+dcopf, grid(ieee30) threads(4)
+display e(total_production_cost)
+display r(load_weighted_lmp_mean)
+matrix list e(b)
+matrix list e(se_hac)
+
+* Direct built-in grid solve, PTDF/LODF matrices, or 8,760h annual dispatch
+dcopf, mode(solve) grid(ieee14) n1
+dcopf, mode(ptdf) grid(ieee30) lodf matrices
+dcopf, mode(annual) grid(ieee30) hours(8760) threads(8)
+```
+
+---
+
 ## Numerical Parity & Verification
 
 Target parity tolerance is **$\le 10^{-8}$** across PTDF/LODF matrices, optimal dispatch (MW), total cost (\$/h), nodal LMPs (\$/MWh), and OLS/HAC/CR1 inference. All values below are computed directly from [benchmarks/results.json](benchmarks/results.json).
@@ -280,6 +351,9 @@ python3 benchmarks/compare_parity.py --runs 3
 |---|---|
 | `crates/dcopf-core/` | Zero-dependency Rust library (`network`, `linalg`, `ptdf`, `lp`, `dcopf`, `lmp`, `dispatch`, `datasets`, `io`, `rng`, `error`) |
 | `crates/dcopf-cli/` | Zero-external-dependency CLI binary (`dcopf`) |
+| `wrappers/python/dcopf_py.py` | Zero-extra-crate Python/NumPy wrapper with CSV/JSON marshaling and doctests |
+| `wrappers/r/dcopf.R` | Zero-extra-crate R wrapper using `data.table::fwrite` with tidy list/`data.frame` outputs |
+| `wrappers/stata/dcopf.ado` | Native Stata `.ado` + Mata wrapper storing results in `e()` and `r()` |
 | [docs/MATH_SPEC.md](docs/MATH_SPEC.md) | Complete mathematical derivations, KKT conditions, edge-case guards, and citations |
 | [docs/DATA_PROVENANCE.md](docs/DATA_PROVENANCE.md) | IEEE test-case sources and real U.S. EIA Form 860/923 schema & heat-rate audit |
 | [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) | Independent numerical, econometric, safety, and benchmark fairness audit |
